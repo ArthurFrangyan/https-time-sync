@@ -12,6 +12,7 @@ CLI_TIMEZONE=""
 NO_SYNC=false
 DRY_RUN=false
 UPDATE_CONFIG=false
+GUI_MODE="auto"
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 
 # TTY-aware terminal colors (disabled in pipes or when NO_COLOR is set)
@@ -45,6 +46,8 @@ Options:
       --timezone TZ     Set system timezone during installation/update (overrides config TIMEZONE)
       --update-config   Replace existing /etc/https-time-sync.conf with package version
                         (backs up previous config to /etc/https-time-sync.conf.bak first)
+      --with-gui        Install desktop GUI manager and Start Menu launcher
+      --no-gui          Skip installing desktop GUI manager (CLI/service only)
       --no-sync         Skip immediate clock sync after installation/update
   -n, --dry-run         Preview actions without modifying any files or system settings
   -h, --help            Show this help message and exit
@@ -66,6 +69,12 @@ while (( $# > 0 )); do
             ;;
         --update-config)
             UPDATE_CONFIG=true
+            ;;
+        --with-gui)
+            GUI_MODE="yes"
+            ;;
+        --no-gui)
+            GUI_MODE="no"
             ;;
         --no-sync)
             NO_SYNC=true
@@ -486,6 +495,34 @@ echo "==> ${ACTION_VERB} sync script and documentation..."
 install_lf_file 0755 "${SCRIPT_DIR}/bin/https-time-sync" "${ROOT_PREFIX}/usr/local/bin/https-time-sync"
 install_lf_file 0644 "${SCRIPT_DIR}/README.md" "${ROOT_PREFIX}/usr/local/share/doc/https-time-sync/README.md"
 install_lf_file 0644 "$CONF_SRC" "$CONF_EXAMPLE"
+if [[ -f "${SCRIPT_DIR}/uninstall.sh" ]]; then
+    install_lf_file 0755 "${SCRIPT_DIR}/uninstall.sh" "${ROOT_PREFIX}/usr/local/share/https-time-sync/uninstall.sh"
+fi
+
+# Desktop GUI & Start Menu launcher (auto-installed on desktop systems unless --no-gui)
+INSTALL_GUI=false
+if [[ -f "${SCRIPT_DIR}/gui/https-time-sync-gui.py" && -f "${SCRIPT_DIR}/desktop/https-time-sync.desktop" ]]; then
+    if [[ "$GUI_MODE" == "yes" ]]; then
+        INSTALL_GUI=true
+    elif [[ "$GUI_MODE" == "auto" ]]; then
+        if [[ -d "${ROOT_PREFIX}/usr/share/applications" ]] && command -v python3 >/dev/null 2>&1; then
+            INSTALL_GUI=true
+        fi
+    fi
+fi
+
+GUI_SUMMARY="not installed (headless / CLI only)"
+if [[ "$INSTALL_GUI" == true ]]; then
+    GUI_DST="${ROOT_PREFIX}/usr/local/bin/https-time-sync-gui"
+    DESKTOP_DST="${ROOT_PREFIX}/usr/local/share/applications/https-time-sync.desktop"
+    echo "==> $(file_action_verb "$GUI_DST") desktop GUI manager and Start Menu launcher..."
+    install_lf_file 0755 "${SCRIPT_DIR}/gui/https-time-sync-gui.py" "$GUI_DST"
+    install_lf_file 0644 "${SCRIPT_DIR}/desktop/https-time-sync.desktop" "$DESKTOP_DST"
+    if [[ "$DRY_RUN" == false && -z "$ROOT_PREFIX" ]] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
+    fi
+    GUI_SUMMARY="installed (Applications -> System/Preferences -> HTTPS Time Sync)"
+fi
 
 if [[ -f "${ROOT_PREFIX}/etc/systemd/system/https-time-sync.timer" || -f "${ROOT_PREFIX}/etc/cron.d/https-time" ]]; then
     echo "==> Cleaning up legacy timer or cron jobs..."
@@ -632,6 +669,7 @@ printf '%s%s%s\n' "$C_GREEN$C_BOLD" "$SYNC_HEADER" "$C_RESET"
 printf '  Clock:    %s\n' "$CLOCK_SUMMARY"
 printf '  Timezone: %s\n' "$FINAL_TZ"
 printf '  Hooks:    %s\n' "$HOOKS_SUMMARY"
+printf '  GUI App:  %s\n' "$GUI_SUMMARY"
 printf '  Service:  %s\n' "$SERVICE_SUMMARY"
 echo ""
 echo "Useful commands:"
