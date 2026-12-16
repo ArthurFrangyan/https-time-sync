@@ -172,8 +172,10 @@ printf '=== 1. Syntax & Line-Ending Checks ===\n'
 
 for f in \
     "${REPO_ROOT}/bin/https-time-sync" \
+    "${REPO_ROOT}/cli/menu.sh" \
     "${REPO_ROOT}/install.sh" \
     "${REPO_ROOT}/uninstall.sh" \
+    "${REPO_ROOT}/scripts/build.sh" \
     "${REPO_ROOT}/tests/test_https_time_sync.sh"; do
     if bash -n "$f"; then
         pass "bash -n $(basename "$f")"
@@ -181,6 +183,22 @@ for f in \
         fail "bash -n $(basename "$f")"
     fi
 done
+
+# Detect a working Python 3 interpreter (avoids Windows Microsoft Store stub)
+PYTHON3_BIN=""
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1; then
+    PYTHON3_BIN="python3"
+elif command -v python >/dev/null 2>&1 && python -c 'import sys; assert sys.version_info[0] == 3' >/dev/null 2>&1; then
+    PYTHON3_BIN="python"
+fi
+
+if [[ -n "$PYTHON3_BIN" ]]; then
+    if "$PYTHON3_BIN" -m py_compile "${REPO_ROOT}/gui/https-time-sync-gui.py" 2>/dev/null; then
+        pass "python3 -m py_compile https-time-sync-gui.py"
+    else
+        fail "python3 -m py_compile https-time-sync-gui.py"
+    fi
+fi
 
 for f in \
     "${REPO_ROOT}/hooks/90-https-time-sync-nm" \
@@ -196,13 +214,17 @@ done
 cr_found=false
 for f in \
     "${REPO_ROOT}/bin/https-time-sync" \
+    "${REPO_ROOT}/cli/menu.sh" \
+    "${REPO_ROOT}/gui/https-time-sync-gui.py" \
+    "${REPO_ROOT}/desktop/https-time-sync.desktop" \
     "${REPO_ROOT}/etc/https-time-sync.conf" \
     "${REPO_ROOT}/systemd/https-time-sync.service" \
     "${REPO_ROOT}/hooks/90-https-time-sync-nm" \
     "${REPO_ROOT}/hooks/90-https-time-sync-dhcpcd" \
     "${REPO_ROOT}/hooks/90-https-time-sync-networkd" \
     "${REPO_ROOT}/install.sh" \
-    "${REPO_ROOT}/uninstall.sh"; do
+    "${REPO_ROOT}/uninstall.sh" \
+    "${REPO_ROOT}/scripts/build.sh"; do
     if LC_ALL=C grep -q $'\r' "$f"; then
         fail "Unexpected CR byte in $(basename "$f")"
         cr_found=true
@@ -465,7 +487,7 @@ EOF
 chmod +x "${MOCK_BIN}/curl"
 
 ver_out="$(run_sync --version 2>&1)"
-assert_contains "$ver_out" "https-time-sync 2.0.0" "--version prints script version"
+assert_contains "$ver_out" "https-time-sync 2.1.0" "--version prints script version"
 
 rc=0
 out="$(run_sync --check 2>&1)" || rc=$?
@@ -486,7 +508,7 @@ mkdir -p "${SANDBOX}/root/etc/NetworkManager/dispatcher.d"
 touch "${SANDBOX}/root/etc/NetworkManager/dispatcher.d/90-https-time-sync"
 printf '1797410200\n' > "$STAMP_PATH"
 status_out="$(HTTPS_TIME_SYNC_ROOT="${SANDBOX}/root" run_sync --status 2>&1)"
-assert_contains "$status_out" "https-time-sync v2.0.0" "--status shows version"
+assert_contains "$status_out" "https-time-sync v2.1.0" "--status shows version"
 assert_contains "$status_out" "Timezone:" "--status prints timezone"
 assert_contains "$status_out" "Native NTP sync:" "--status prints NTP status"
 assert_contains "$status_out" "Boot stamp:" "--status prints boot stamp status"
@@ -699,7 +721,7 @@ fi
 rc=0
 out="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$FAKE_ROOT" bash "${REPO_ROOT}/install.sh" --no-sync 2>&1)" || rc=$?
 assert_eq "0" "$rc" "install.sh fresh install succeeds"
-assert_contains "$out" "Performing fresh installation of https-time-sync v2.0.0" "Fresh install logs fresh installation banner with version"
+assert_contains "$out" "Performing fresh installation of https-time-sync v2.1.0" "Fresh install logs fresh installation banner with version"
 assert_contains "$out" "Installed:  ${FAKE_ROOT}/usr/local/bin/https-time-sync" "Fresh install logs Installed for binary"
 assert_contains "$out" "https-time-sync.conf.example" "Fresh install installs reference config example"
 assert_contains "$out" "Keeping existing system timezone (Etc/UTC)" "Fresh install shows active system timezone"
@@ -737,7 +759,7 @@ assert_contains "$(cat "${FAKE_ROOT}/etc/https-time-sync.conf")" "RESYNC_INTERVA
 rc=0
 out="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$FAKE_ROOT" bash "${REPO_ROOT}/install.sh" --no-sync 2>&1)" || rc=$?
 assert_eq "0" "$rc" "install.sh smart-migration update succeeds"
-assert_contains "$out" "Existing https-time-sync installation detected; updating (legacy -> v2.0.0)" "Update logs version transition banner"
+assert_contains "$out" "Existing https-time-sync installation detected; updating (legacy -> v2.1.0)" "Update logs version transition banner"
 assert_contains "$out" "Migrating configuration (preserving existing settings)" "Update runs smart config migration"
 assert_contains "$out" "Backed up:  ${FAKE_ROOT}/etc/https-time-sync.conf.bak" "Smart migration backs up old config to .bak"
 assert_contains "$out" "Migrated:   ${FAKE_ROOT}/etc/https-time-sync.conf" "Smart migration writes migrated config"
@@ -790,6 +812,140 @@ assert_eq "0" "$rc" "install.sh re-run when up to date succeeds"
 assert_contains "$out" "Up to date: ${FAKE_ROOT}/etc/https-time-sync.conf (keeping existing settings)" "Re-run does not re-migrate already-migrated config"
 assert_contains "$out" "Up to date: ${FAKE_ROOT}/usr/local/bin/https-time-sync" "Re-run logs Up to date for unchanged binary"
 assert_contains "$out" "Update complete" "Re-run logs Update complete"
+
+# 6) --with-gui installs GUI helper, Start Menu .desktop entry, and uninstall helper; uninstall.sh cleans them up
+rc=0
+out="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$FAKE_ROOT" bash "${REPO_ROOT}/install.sh" --with-gui --no-sync 2>&1)" || rc=$?
+assert_eq "0" "$rc" "install.sh --with-gui succeeds"
+if [[ -f "${FAKE_ROOT}/usr/local/bin/https-time-sync-gui" && -f "${FAKE_ROOT}/usr/local/share/applications/https-time-sync.desktop" && -f "${FAKE_ROOT}/usr/local/share/https-time-sync/uninstall.sh" ]]; then
+    pass "install.sh --with-gui installs GUI binary, Start Menu .desktop, and uninstall helper"
+else
+    fail "install.sh --with-gui missing one or more GUI files"
+fi
+
+rc=0
+out="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$FAKE_ROOT" bash "${REPO_ROOT}/uninstall.sh" --purge 2>&1)" || rc=$?
+assert_eq "0" "$rc" "uninstall.sh --purge succeeds against fake root"
+if [[ ! -e "${FAKE_ROOT}/usr/local/bin/https-time-sync-gui" && ! -e "${FAKE_ROOT}/usr/local/share/applications/https-time-sync.desktop" && ! -e "${FAKE_ROOT}/etc/https-time-sync.conf" && ! -e "${FAKE_ROOT}/etc/https-time-sync.conf.bak" ]]; then
+    pass "uninstall.sh --purge removes GUI, Start Menu .desktop, config, and .bak"
+else
+    fail "uninstall.sh --purge left files behind"
+fi
+
+printf '\n=== 4. Single-File Build & Bundle Tests ===\n'
+
+setup_sandbox "t_build_bundles"
+DIST_TEST="${SANDBOX}/dist"
+BUNDLE_ROOT="${SANDBOX}/bundle_root"
+mkdir -p \
+    "${BUNDLE_ROOT}/etc/NetworkManager/dispatcher.d" \
+    "${BUNDLE_ROOT}/etc/systemd/system" \
+    "${BUNDLE_ROOT}/usr/local/bin"
+
+cat > "${MOCK_BIN}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/systemctl"
+
+cat > "${MOCK_BIN}/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'HTTP/2 200\r\ndate: Wed, 16 Dec 2026 08:36:40 GMT\r\n\r\n'
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/curl"
+
+rc=0
+build_out="$(bash "${REPO_ROOT}/scripts/build.sh" --out-dir "$DIST_TEST" 2>&1)" || rc=$?
+assert_eq "0" "$rc" "scripts/build.sh succeeds"
+
+CLI_BUNDLE="${DIST_TEST}/v2.1.0/https-time-sync-cli-v2.1.0.sh"
+GUI_BUNDLE="${DIST_TEST}/v2.1.0/HTTPS-Time-Sync-v2.1.0.desktop"
+SUMS_FILE="${DIST_TEST}/v2.1.0/SHA256SUMS.txt"
+
+if [[ -f "$CLI_BUNDLE" && -f "$GUI_BUNDLE" && -f "$SUMS_FILE" ]]; then
+    pass "build.sh outputs version-separated dist/v2.1.0/ CLI, GUI .desktop, and SHA256SUMS.txt"
+else
+    fail "build.sh did not create expected files in dist/v2.1.0/"
+fi
+
+if bash -n "$CLI_BUNDLE"; then
+    pass "Single-file CLI bundle passes bash -n"
+else
+    fail "Single-file CLI bundle failed bash -n"
+fi
+
+if ! LC_ALL=C grep -q $'\r' "$CLI_BUNDLE" && ! LC_ALL=C grep -q $'\r' "$GUI_BUNDLE"; then
+    pass "Single-file CLI and GUI bundles contain pure LF line endings"
+else
+    fail "CR bytes found in built single-file bundles"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    if (cd "${DIST_TEST}/v2.1.0" && sha256sum -c SHA256SUMS.txt >/dev/null 2>&1); then
+        pass "SHA256SUMS.txt verifies cleanly"
+    else
+        fail "SHA256SUMS.txt verification failed"
+    fi
+fi
+
+# Verify single-file CLI bundle executes version, check, install, status, and uninstall end-to-end
+cli_ver="$(bash "$CLI_BUNDLE" --version 2>&1)"
+assert_contains "$cli_ver" "https-time-sync-cli 2.1.0" "Single-file CLI bundle --version works"
+
+rc=0
+cli_inst="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$BUNDLE_ROOT" bash "$CLI_BUNDLE" install --with-gui --no-sync 2>&1)" || rc=$?
+assert_eq "0" "$rc" "Single-file CLI bundle 'install --with-gui --no-sync' succeeds"
+assert_contains "$cli_inst" "Installation complete" "Single-file CLI bundle installs cleanly"
+
+rc=0
+cli_chk="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$BUNDLE_ROOT" bash "$CLI_BUNDLE" check 2>&1)" || rc=$?
+assert_eq "0" "$rc" "Single-file CLI bundle 'check' succeeds"
+assert_contains "$cli_chk" "verified" "Single-file CLI bundle 'check' runs endpoint probe table"
+
+# Verify single-file GUI .desktop Exec= line is spec-clean and embedded payload unpacks cleanly
+exec_line="$(grep '^Exec=' "$GUI_BUNDLE")"
+assert_contains "$exec_line" "%k" "GUI .desktop Exec= line includes %k self-path"
+assert_not_contains "$exec_line" '\' "GUI .desktop Exec= line has no backslashes that could break desktop parsers"
+
+# Verify embedded payload inside GUI .desktop decodes cleanly in pure shell (no Python required)
+desktop_listing="$(awk '/^#__PAYLOAD_BEGIN__$/{f=1;next}/^#__PAYLOAD_END__$/{f=0}f{sub(/^#/,"");print}' "$GUI_BUNDLE" | base64 -d | tar -tzf - 2>/dev/null || true)"
+assert_contains "$desktop_listing" "gui/https-time-sync-gui.py" "GUI .desktop payload contains gui/https-time-sync-gui.py"
+assert_contains "$desktop_listing" "bin/https-time-sync" "GUI .desktop payload contains bin/https-time-sync"
+assert_contains "$desktop_listing" "install.sh" "GUI .desktop payload contains install.sh"
+assert_contains "$desktop_listing" "desktop/https-time-sync.desktop" "GUI .desktop payload contains Start Menu .desktop"
+
+# Verify CLI single-file bundle interactive menu/uninstall works too
+rc=0
+cli_uninst="$(PATH="${MOCK_BIN}:${PATH}" HTTPS_TIME_SYNC_ROOT="$BUNDLE_ROOT" bash "$CLI_BUNDLE" uninstall --purge 2>&1)" || rc=$?
+assert_eq "0" "$rc" "Single-file CLI bundle 'uninstall --purge' succeeds"
+assert_contains "$cli_uninst" "Uninstall complete" "Single-file CLI bundle uninstalls cleanly"
+
+if [[ -n "$PYTHON3_BIN" ]]; then
+    # Test the exact Python snippet embedded in the .desktop Exec= line (with spaces in path & file:// URI!)
+    SPACE_DIR="${SANDBOX}/USB Drive With Spaces"
+    mkdir -p "$SPACE_DIR"
+    cp "$GUI_BUNDLE" "${SPACE_DIR}/HTTPS-Time-Sync-v2.1.0.desktop"
+    py_snippet="$(printf '%s' "$exec_line" | sed -E 's/^Exec=python3 -c "(.*)" %k$/\1/')"
+
+    gui_ver="$("$PYTHON3_BIN" -c "$py_snippet" "${SPACE_DIR}/HTTPS-Time-Sync-v2.1.0.desktop" --version 2>&1)"
+    assert_contains "$gui_ver" "https-time-sync-gui 2.1.0" "Single-file GUI .desktop unpacks and runs --version from path with spaces"
+
+    gui_empty="$(HTTPS_TIME_SYNC_ROOT="$BUNDLE_ROOT" "$PYTHON3_BIN" -c "$py_snippet" "file://${SPACE_DIR// /%20}/HTTPS-Time-Sync-v2.1.0.desktop" --dump-state 2>&1)"
+    assert_contains "$gui_empty" '"mode": "not_installed"' "Single-file GUI .desktop handles file:// URI and detects not_installed"
+
+    OLD_ROOT="${SANDBOX}/old_root"
+    mkdir -p "${OLD_ROOT}/usr/local/bin"
+    printf 'readonly VERSION="2.0.0"\n' > "${OLD_ROOT}/usr/local/bin/https-time-sync"
+    gui_old="$(HTTPS_TIME_SYNC_ROOT="$OLD_ROOT" "$PYTHON3_BIN" -c "$py_snippet" "${SPACE_DIR}/HTTPS-Time-Sync-v2.1.0.desktop" --dump-state 2>&1)"
+    assert_contains "$gui_old" '"mode": "update_available"' "GUI state detects update_available when v2.0.0 is installed"
+
+    CUR_ROOT="${SANDBOX}/cur_root"
+    mkdir -p "${CUR_ROOT}/usr/local/bin"
+    printf 'readonly VERSION="2.1.0"\n' > "${CUR_ROOT}/usr/local/bin/https-time-sync"
+    gui_cur="$(HTTPS_TIME_SYNC_ROOT="$CUR_ROOT" "$PYTHON3_BIN" -c "$py_snippet" "${SPACE_DIR}/HTTPS-Time-Sync-v2.1.0.desktop" --dump-state 2>&1)"
+    assert_contains "$gui_cur" '"mode": "up_to_date"' "GUI state detects up_to_date when v2.1.0 is installed"
+fi
 
 printf '\n========================================\n'
 printf 'Passed: %d  Failed: %d\n' "$PASS_COUNT" "$FAIL_COUNT"
