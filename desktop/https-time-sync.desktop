@@ -1,0 +1,15 @@
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=HTTPS Time Sync
+GenericName=Clock Synchronization Manager
+Comment=Sync system clock over HTTPS when NTP is blocked
+Exec=/usr/local/bin/https-time-sync-gui
+Icon=preferences-system-time
+Terminal=false
+Categories=System;Settings;
+Keywords=time;clock;sync;ntp;https;date;
+StartupNotify=true
