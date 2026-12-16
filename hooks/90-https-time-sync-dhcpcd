@@ -1,0 +1,14 @@
+# dhcpcd hook (sourced by dhcpcd-run-hooks -- do NOT use 'exit' here)
+# If not yet synced this boot, wake up https-time-sync immediately when an address is configured.
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+if [ ! -f /run/https-time-sync.stamp ]; then
+    case "${reason:-}" in
+        BOUND|RENEW|REBIND|REBOOT|STATIC|BOUND6|RENEW6|REBIND6|STATIC6)
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl reload-or-restart --no-block https-time-sync.service >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+fi

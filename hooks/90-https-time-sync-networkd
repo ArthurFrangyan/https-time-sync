@@ -1,0 +1,12 @@
+#!/bin/sh
+# networkd-dispatcher hook (routable.d): if not yet synced this boot, wake up https-time-sync.
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+[ -f /run/https-time-sync.stamp ] && exit 0
+[ "${IFACE:-}" = "lo" ] && exit 0
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload-or-restart --no-block https-time-sync.service >/dev/null 2>&1 || true
+fi
+exit 0

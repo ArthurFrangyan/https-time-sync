@@ -1,0 +1,1210 @@
+#!/usr/bin/env bash
+# https-time-sync: Zero-idle fallback system clock synchronization over HTTPS Date headers.
+# Designed for Linux / Raspberry Pi systems on networks where NTP (UDP/123) and HTTP (TCP/80) are blocked.
+# Runs once per boot (waiting quietly with backoff only while offline), then exits completely.
+#
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+readonly VERSION="2.0.0"
+
+ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
+CONFIG_FILE="${ROOT_PREFIX}/etc/https-time-sync.conf"
+STAMP_FILE="${HTTPS_TIME_SYNC_STAMP_FILE:-${ROOT_PREFIX}/run/https-time-sync.stamp}"
+LOCK_FILE="${HTTPS_TIME_SYNC_LOCK_FILE:-${ROOT_PREFIX}/run/https-time-sync.lock}"
+
+# Defaults (overridden by /etc/https-time-sync.conf if present)
+TIMEZONE=""
+ENDPOINTS="https://www.google.com https://deb.debian.org https://1.1.1.1 https://www.apple.com"
+MIN_QUORUM=2
+MAX_SKEW_SEC=60
+MIN_STEP_SEC=2
+ALLOW_SINGLE_FALLBACK=true
+ALLOW_INSECURE_BOOTSTRAP=true
+MIN_VALID_YEAR=2025
+MAX_VALID_YEAR=2045
+CONNECT_TIMEOUT=3
+MAX_TIME=6
+RETRY_INITIAL_SEC=5
+RETRY_MAX_SEC=120
+FORCE_IPV4="auto"
+NTP_GRACE_SEC=2
+
+FORCE_RUN=false
+WAIT_MODE=false
+DRY_RUN=false
+VERBOSE=false
+STATUS_MODE=false
+
+# Return codes
+readonly RC_OK=0
+readonly RC_VERIFY_OR_QUORUM=1
+readonly RC_USAGE=2
+readonly RC_FATAL=69
+readonly RC_TEMPFAIL=75
+
+# TTY-aware terminal colors (plain text in systemd journal, pipes, or when NO_COLOR is set)
+C_BOLD=""
+C_GREEN=""
+C_YELLOW=""
+C_RED=""
+C_CYAN=""
+C_DIM=""
+C_RESET=""
+
+init_colors() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" && -z "${JOURNAL_STREAM:-}" && "${TERM:-}" != "dumb" ]]; then
+        C_BOLD=$'\033[1m'
+        C_GREEN=$'\033[32m'
+        C_YELLOW=$'\033[33m'
+        C_RED=$'\033[31m'
+        C_CYAN=$'\033[36m'
+        C_DIM=$'\033[2m'
+        C_RESET=$'\033[0m'
+    fi
+}
+
+log_emit() {
+    local level="$1"
+    shift
+    local msg="$*"
+
+    if [[ -n "${JOURNAL_STREAM:-}" ]]; then
+        case "$level" in
+            ERROR) printf '<3>[https-time-sync] ERROR: %s\n' "$msg" ;;
+            WARN)  printf '<4>[https-time-sync] WARN: %s\n' "$msg" ;;
+            DEBUG) printf '<7>[https-time-sync] DEBUG: %s\n' "$msg" ;;
+            *)     printf '<6>[https-time-sync] %s\n' "$msg" ;;
+        esac
+    else
+        case "$level" in
+            ERROR) printf '%s[https-time-sync] ERROR:%s %s\n' "$C_RED" "$C_RESET" "$msg" >&2 ;;
+            WARN)  printf '%s[https-time-sync] WARN:%s %s\n' "$C_YELLOW" "$C_RESET" "$msg" >&2 ;;
+            DEBUG) printf '%s[https-time-sync] DEBUG:%s %s\n' "$C_DIM" "$C_RESET" "$msg" ;;
+            *)     printf '%s[https-time-sync]%s %s\n' "$C_CYAN" "$C_RESET" "$msg" ;;
+        esac
+    fi
+}
+
+log_info()  { log_emit INFO  "$*"; }
+log_warn()  { log_emit WARN  "$*"; }
+log_err()   { log_emit ERROR "$*"; }
+log_debug() {
+    if [[ "$VERBOSE" == true ]]; then
+        log_emit DEBUG "$*"
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: https-time-sync [OPTIONS]
+
+Zero-idle fallback system clock synchronization over HTTPS Date headers (v${VERSION}).
+
+Options:
+  -f, --force           Force sync even if already synced, NTP active, or skew <= MIN_STEP_SEC
+  -w, --wait            Retry with exponential backoff until synced once, then exit
+  -n, --dry-run,        Query endpoints and display a per-endpoint table without modifying
+      --check           the clock or boot stamp (no sudo required)
+  -v, --verbose         Log detailed per-endpoint results, RTT, and curl error details
+      --status          Show human-readable clock, NTP, stamp, service, and hook status
+      --config PATH     Use an alternate configuration file (default: /etc/https-time-sync.conf)
+  -V, --version         Print version and exit
+  -h, --help            Show this help message and exit
+EOF
+}
+
+# Safe KEY=VALUE config parser: strips CRLF, ignores comments, rejects code execution.
+load_config() {
+    local cfg="$1"
+    if [[ ! -r "$cfg" ]]; then
+        return 0
+    fi
+
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        if [[ "$line" != *=* ]]; then
+            log_warn "Ignoring malformed config line in $cfg: $line"
+            continue
+        fi
+
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+
+        if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        else
+            val="${val%%#*}"
+            val="${val%"${val##*[![:space:]]}"}"
+        fi
+
+        case "$key" in
+            TIMEZONE)                 TIMEZONE="$val" ;;
+            ENDPOINTS)                ENDPOINTS="$val" ;;
+            MIN_QUORUM)               MIN_QUORUM="$val" ;;
+            MAX_SKEW_SEC)             MAX_SKEW_SEC="$val" ;;
+            MIN_STEP_SEC)             MIN_STEP_SEC="$val" ;;
+            ALLOW_SINGLE_FALLBACK)    ALLOW_SINGLE_FALLBACK="$val" ;;
+            ALLOW_INSECURE_BOOTSTRAP) ALLOW_INSECURE_BOOTSTRAP="$val" ;;
+            MIN_VALID_YEAR)           MIN_VALID_YEAR="$val" ;;
+            MAX_VALID_YEAR)           MAX_VALID_YEAR="$val" ;;
+            CONNECT_TIMEOUT)          CONNECT_TIMEOUT="$val" ;;
+            MAX_TIME)                 MAX_TIME="$val" ;;
+            RETRY_INITIAL_SEC)        RETRY_INITIAL_SEC="$val" ;;
+            RETRY_MAX_SEC)            RETRY_MAX_SEC="$val" ;;
+            FORCE_IPV4)               FORCE_IPV4="$val" ;;
+            NTP_GRACE_SEC)            NTP_GRACE_SEC="$val" ;;
+            RESYNC_INTERVAL_SEC)
+                # Legacy timer-era setting (unused in zero-idle edition; ignore silently unless --verbose)
+                log_debug "Ignoring legacy config key '$key' in $cfg (unused in zero-idle edition)."
+                ;;
+            *)
+                log_warn "Ignoring unknown config key '$key' in $cfg"
+                ;;
+        esac
+    done < "$cfg"
+}
+
+is_uint() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+is_bool() {
+    [[ "$1" == "true" || "$1" == "false" ]]
+}
+
+ENDPOINT_LIST=()
+
+validate_config() {
+    local ok=true
+
+    if ! is_uint "$MIN_QUORUM" || (( 10#$MIN_QUORUM < 1 )); then
+        log_err "Invalid MIN_QUORUM='$MIN_QUORUM' (must be integer >= 1)."
+        ok=false
+    fi
+    if ! is_uint "$MAX_SKEW_SEC"; then
+        log_err "Invalid MAX_SKEW_SEC='$MAX_SKEW_SEC' (must be integer >= 0)."
+        ok=false
+    fi
+    if ! is_uint "$MIN_STEP_SEC"; then
+        log_err "Invalid MIN_STEP_SEC='$MIN_STEP_SEC' (must be integer >= 0)."
+        ok=false
+    fi
+    if ! is_uint "$NTP_GRACE_SEC"; then
+        log_err "Invalid NTP_GRACE_SEC='$NTP_GRACE_SEC' (must be integer >= 0)."
+        ok=false
+    fi
+    if ! is_bool "$ALLOW_SINGLE_FALLBACK"; then
+        log_err "Invalid ALLOW_SINGLE_FALLBACK='$ALLOW_SINGLE_FALLBACK' (must be true or false)."
+        ok=false
+    fi
+    if ! is_bool "$ALLOW_INSECURE_BOOTSTRAP"; then
+        log_err "Invalid ALLOW_INSECURE_BOOTSTRAP='$ALLOW_INSECURE_BOOTSTRAP' (must be true or false)."
+        ok=false
+    fi
+    if [[ ! "$MIN_VALID_YEAR" =~ ^[0-9]{4}$ || ! "$MAX_VALID_YEAR" =~ ^[0-9]{4}$ ]] || (( 10#$MIN_VALID_YEAR > 10#$MAX_VALID_YEAR )); then
+        log_err "Invalid year bounds MIN_VALID_YEAR='$MIN_VALID_YEAR' MAX_VALID_YEAR='$MAX_VALID_YEAR'."
+        ok=false
+    fi
+    if ! is_uint "$CONNECT_TIMEOUT" || (( 10#$CONNECT_TIMEOUT < 1 )); then
+        log_err "Invalid CONNECT_TIMEOUT='$CONNECT_TIMEOUT' (must be integer >= 1)."
+        ok=false
+    fi
+    if ! is_uint "$MAX_TIME" || (( 10#$MAX_TIME < 1 )); then
+        log_err "Invalid MAX_TIME='$MAX_TIME' (must be integer >= 1)."
+        ok=false
+    fi
+    if ! is_uint "$RETRY_INITIAL_SEC" || (( 10#$RETRY_INITIAL_SEC < 1 )); then
+        log_err "Invalid RETRY_INITIAL_SEC='$RETRY_INITIAL_SEC' (must be integer >= 1)."
+        ok=false
+    fi
+    if ! is_uint "$RETRY_MAX_SEC" || (( 10#$RETRY_MAX_SEC < 1 )); then
+        log_err "Invalid RETRY_MAX_SEC='$RETRY_MAX_SEC' (must be integer >= 1)."
+        ok=false
+    fi
+    if [[ "$FORCE_IPV4" != "true" && "$FORCE_IPV4" != "false" && "$FORCE_IPV4" != "auto" ]]; then
+        log_err "Invalid FORCE_IPV4='$FORCE_IPV4' (must be true, false, or auto)."
+        ok=false
+    fi
+
+    # Parse ENDPOINTS without pathname globbing
+    ENDPOINT_LIST=()
+    local raw_ep=()
+    local ep
+    read -r -a raw_ep <<< "$ENDPOINTS" || true
+    for ep in "${raw_ep[@]}"; do
+        if [[ "$ep" != https://* ]]; then
+            log_warn "Ignoring non-HTTPS endpoint: $ep"
+            continue
+        fi
+        ENDPOINT_LIST+=("$ep")
+    done
+    if (( ${#ENDPOINT_LIST[@]} == 0 )); then
+        log_err "No valid https:// endpoints configured in ENDPOINTS."
+        ok=false
+    fi
+
+    if [[ "$ok" == false ]]; then
+        return "$RC_FATAL"
+    fi
+
+    # Normalize integers (strip leading zeros) and cross-field constraints
+    MIN_QUORUM=$(( 10#$MIN_QUORUM ))
+    MAX_SKEW_SEC=$(( 10#$MAX_SKEW_SEC ))
+    MIN_STEP_SEC=$(( 10#$MIN_STEP_SEC ))
+    NTP_GRACE_SEC=$(( 10#$NTP_GRACE_SEC ))
+    MIN_VALID_YEAR=$(( 10#$MIN_VALID_YEAR ))
+    MAX_VALID_YEAR=$(( 10#$MAX_VALID_YEAR ))
+    CONNECT_TIMEOUT=$(( 10#$CONNECT_TIMEOUT ))
+    MAX_TIME=$(( 10#$MAX_TIME ))
+    RETRY_INITIAL_SEC=$(( 10#$RETRY_INITIAL_SEC ))
+    RETRY_MAX_SEC=$(( 10#$RETRY_MAX_SEC ))
+
+    if (( RETRY_MAX_SEC < RETRY_INITIAL_SEC )); then
+        RETRY_MAX_SEC=$RETRY_INITIAL_SEC
+    fi
+    if (( MAX_TIME < CONNECT_TIMEOUT )); then
+        MAX_TIME=$CONNECT_TIMEOUT
+    fi
+
+    # Guard against 32-bit time_t (Y2038) overflow on older 32-bit ARM images
+    if (( MAX_VALID_YEAR > 2037 )); then
+        local probe_2040
+        probe_2040="$(LC_ALL=C date -u -d '2040-01-01 00:00:00' +%s 2>/dev/null || true)"
+        if [[ "$probe_2040" != "2208988800" ]]; then
+            log_debug "32-bit time_t detected; clamping MAX_VALID_YEAR from $MAX_VALID_YEAR to 2037."
+            MAX_VALID_YEAR=2037
+        fi
+    fi
+
+    return 0
+}
+
+SLEEP_PID=""
+SHUTDOWN_REQUESTED=false
+WAKE_REQUESTED=false
+
+handle_term() {
+    SHUTDOWN_REQUESTED=true
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+handle_wake() {
+    WAKE_REQUESTED=true
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+interruptible_sleep() {
+    local duration="$1"
+    if [[ "$SHUTDOWN_REQUESTED" == true || "$WAKE_REQUESTED" == true ]]; then
+        return 0
+    fi
+    sleep "$duration" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+}
+
+# Monotonic timestamp in centiseconds (0.01s) using /proc/uptime (zero forks on Linux).
+mono_centis() {
+    if [[ -n "${HTTPS_TIME_SYNC_MONO_CMD:-}" ]]; then
+        eval "$HTTPS_TIME_SYNC_MONO_CMD"
+        return 0
+    fi
+    local up sec frac
+    if [[ -r /proc/uptime ]]; then
+        read -r up _ < /proc/uptime
+        if [[ "$up" == *.* ]]; then
+            sec="${up%%.*}"
+            frac="${up#*.}00"
+            frac="${frac:0:2}"
+        else
+            sec="$up"
+            frac="00"
+        fi
+        printf '%d\n' $(( 10#$sec * 100 + 10#$frac ))
+    else
+        printf '%d\n' $(( $(LC_ALL=C date -u +%s) * 100 ))
+    fi
+}
+
+format_centis() {
+    local cs="$1"
+    printf '%d.%02ds' $(( cs / 100 )) $(( cs % 100 ))
+}
+
+format_signed_sec() {
+    local s="$1"
+    if (( s >= 0 )); then
+        printf '+%ds' "$s"
+    else
+        printf '%ds' "$s"
+    fi
+}
+
+write_stamp() {
+    local content="$1"
+    if ! printf '%s\n' "$content" > "$STAMP_FILE" 2>/dev/null; then
+        log_warn "Could not write boot stamp file $STAMP_FILE."
+    fi
+}
+
+check_native_ntp() {
+    if command -v timedatectl >/dev/null 2>&1; then
+        local ntp_synced
+        ntp_synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+        if [[ "$ntp_synced" == "yes" ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Extract the LAST HTTP Date header in pure bash (CRLF-safe and HTTPS CONNECT proxy-safe).
+extract_last_date_header() {
+    local headers="$1"
+    local line lower val last_date=""
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        lower="${line,,}"
+        if [[ "$lower" == date:* ]]; then
+            val="${line#*:}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            if [[ -n "$val" ]]; then
+                last_date="$val"
+            fi
+        fi
+    done <<< "$headers"
+
+    printf '%s' "$last_date"
+}
+
+# Distinguish clock-plausible TLS verification failures from explicitly untrusted CA / MITM errors.
+is_clock_plausible_tls_error() {
+    local curl_rc="$1"
+    local err_text="${2,,}"
+
+    if (( curl_rc != 60 && curl_rc != 51 )); then
+        return 1
+    fi
+
+    # Reject obvious non-clock certificate errors (captive portal self-signed cert, wrong host, missing CA)
+    case "$err_text" in
+        *"self-signed"*|*"self signed"*|*"unable to get local issuer"*|*"unknown ca"*|*"does not match"*|*"subject name"*|*"hostname"*|*"revoked"*)
+            return 1
+            ;;
+    esac
+
+    return 0
+}
+
+is_tls_verify_error() {
+    local curl_rc="$1"
+    (( curl_rc == 60 || curl_rc == 51 || curl_rc == 35 ))
+}
+
+# Query a single endpoint and populate LAST_QUERY_* globals.
+LAST_QUERY_RC=0
+LAST_QUERY_ERR=""
+LAST_QUERY_EPOCH=""
+LAST_QUERY_YEAR=""
+LAST_QUERY_OFFSET_CS=""
+LAST_QUERY_RTT_CS=0
+
+query_endpoint() {
+    local url="$1"
+    local insecure_mode="$2"
+    local ip_mode="$3"
+
+    LAST_QUERY_RC=0
+    LAST_QUERY_ERR=""
+    LAST_QUERY_EPOCH=""
+    LAST_QUERY_YEAR=""
+    LAST_QUERY_OFFSET_CS=""
+    LAST_QUERY_RTT_CS=0
+
+    local curl_args=(
+        --silent
+        --show-error
+        --head
+        --proto =https
+        --connect-timeout "$CONNECT_TIMEOUT"
+        --max-time "$MAX_TIME"
+    )
+    if [[ "$ip_mode" == "ipv4" ]]; then
+        curl_args+=(--ipv4)
+    fi
+    if [[ "$insecure_mode" == true ]]; then
+        curl_args+=(--insecure)
+    fi
+
+    local t_start t_end output rc=0
+    t_start="$(mono_centis)"
+    output="$(LC_ALL=C curl "${curl_args[@]}" "$url" 2>&1)" || rc=$?
+    t_end="$(mono_centis)"
+
+    LAST_QUERY_RC=$rc
+    LAST_QUERY_RTT_CS=$(( t_end - t_start ))
+    if (( LAST_QUERY_RTT_CS < 0 )); then
+        LAST_QUERY_RTT_CS=0
+    fi
+
+    if (( rc != 0 )); then
+        LAST_QUERY_ERR="${output//$'\r'/}"
+        LAST_QUERY_ERR="${LAST_QUERY_ERR//$'\n'/ }"
+        log_debug "Endpoint $url (insecure=$insecure_mode, ip=$ip_mode) failed (curl rc=$rc): $LAST_QUERY_ERR"
+        return 1
+    fi
+
+    local raw_date parsed epoch="" year=""
+    raw_date="$(extract_last_date_header "$output")"
+    if [[ -z "$raw_date" ]]; then
+        LAST_QUERY_ERR="missing Date header"
+        log_debug "Endpoint $url returned no Date header."
+        return 1
+    fi
+
+    parsed="$(LC_ALL=C date -u -d "$raw_date" '+%s %Y' 2>/dev/null || true)"
+    read -r epoch year <<< "$parsed" || true
+
+    if [[ ! "$epoch" =~ ^[0-9]+$ || ! "$year" =~ ^[0-9]{4}$ ]]; then
+        log_warn "Could not parse Date header '$raw_date' from $url"
+        LAST_QUERY_ERR="unparseable Date header"
+        return 1
+    fi
+
+    if (( 10#$year < MIN_VALID_YEAR || 10#$year > MAX_VALID_YEAR )); then
+        log_warn "Ignoring out-of-range year ($year) from $url"
+        LAST_QUERY_ERR="out-of-range year ($year)"
+        return 1
+    fi
+
+    LAST_QUERY_EPOCH=$(( 10#$epoch ))
+    LAST_QUERY_YEAR=$(( 10#$year ))
+    # Wall-clock offset relative to monotonic clock (centiseconds), compensated for RTT/2
+    LAST_QUERY_OFFSET_CS=$(( LAST_QUERY_EPOCH * 100 + LAST_QUERY_RTT_CS / 2 - t_end ))
+
+    log_debug "Endpoint $url (insecure=$insecure_mode, ip=$ip_mode): Date='$raw_date' epoch=$LAST_QUERY_EPOCH rtt=$(format_centis "$LAST_QUERY_RTT_CS")"
+    return 0
+}
+
+# Compute the largest agreeing cluster (within MAX_SKEW_SEC) and its median offset.
+# Inputs: VALID_OFFSETS[@], VALID_SOURCES[@]
+# Outputs: QUORUM_COUNT, QUORUM_OFFSET_CS, QUORUM_SOURCES[@]
+QUORUM_COUNT=0
+QUORUM_OFFSET_CS=0
+QUORUM_SOURCES=()
+
+find_quorum() {
+    QUORUM_COUNT=0
+    QUORUM_OFFSET_CS=0
+    QUORUM_SOURCES=()
+
+    local n=${#VALID_OFFSETS[@]}
+    if (( n == 0 )); then
+        return 1
+    fi
+
+    local max_skew_cs=$(( MAX_SKEW_SEC * 100 ))
+    local best_count=0
+    local best_spread=-1
+    local best_indices=()
+    local i j diff min_v max_v spread
+    local cur_indices=()
+
+    for (( i = 0; i < n; i++ )); do
+        cur_indices=()
+        min_v="${VALID_OFFSETS[$i]}"
+        max_v="${VALID_OFFSETS[$i]}"
+        for (( j = 0; j < n; j++ )); do
+            diff=$(( VALID_OFFSETS[i] - VALID_OFFSETS[j] ))
+            (( diff < 0 )) && diff=$(( -diff ))
+            if (( diff <= max_skew_cs )); then
+                cur_indices+=("$j")
+                if (( VALID_OFFSETS[j] < min_v )); then min_v="${VALID_OFFSETS[$j]}"; fi
+                if (( VALID_OFFSETS[j] > max_v )); then max_v="${VALID_OFFSETS[$j]}"; fi
+            fi
+        done
+        spread=$(( max_v - min_v ))
+        if (( ${#cur_indices[@]} > best_count )) || { (( ${#cur_indices[@]} == best_count )) && (( best_spread < 0 || spread < best_spread )); }; then
+            best_count=${#cur_indices[@]}
+            best_spread=$spread
+            best_indices=("${cur_indices[@]}")
+        fi
+    done
+
+    QUORUM_COUNT=$best_count
+
+    # Insertion-sort the winning cluster's offsets to find exact median
+    local sorted=()
+    local idx val k
+    for idx in "${best_indices[@]}"; do
+        QUORUM_SOURCES+=("${VALID_SOURCES[$idx]}")
+        val="${VALID_OFFSETS[$idx]}"
+        sorted+=("$val")
+        k=$(( ${#sorted[@]} - 1 ))
+        while (( k > 0 && sorted[k - 1] > sorted[k] )); do
+            local tmp="${sorted[$(( k - 1 ))]}"
+            sorted[$(( k - 1 ))]="${sorted[$k]}"
+            sorted[$k]="$tmp"
+            k=$(( k - 1 ))
+        done
+    done
+
+    local m=${#sorted[@]}
+    if (( m % 2 == 1 )); then
+        QUORUM_OFFSET_CS="${sorted[$(( m / 2 ))]}"
+    else
+        QUORUM_OFFSET_CS=$(( (sorted[m / 2 - 1] + sorted[m / 2]) / 2 ))
+    fi
+
+    return 0
+}
+
+# Per-endpoint probe table records (used to print a clean summary in --check / --dry-run)
+PROBE_URLS=()
+PROBE_TLS=()
+PROBE_RTT=()
+PROBE_UTC=()
+PROBE_DELTA=()
+PROBE_NOTES=()
+
+reset_probe_table() {
+    PROBE_URLS=()
+    PROBE_TLS=()
+    PROBE_RTT=()
+    PROBE_UTC=()
+    PROBE_DELTA=()
+    PROBE_NOTES=()
+}
+
+print_probe_table() {
+    local n=${#PROBE_URLS[@]}
+    if (( n == 0 )); then
+        return 0
+    fi
+
+    printf '%s%-30s %-10s %-7s %-20s %-9s%s\n' \
+        "$C_BOLD" "Endpoint" "TLS" "RTT" "Server Time (UTC)" "Delta" "$C_RESET"
+    printf '%-30s %-10s %-7s %-20s %-9s\n' \
+        "------------------------------" "----------" "-------" "--------------------" "---------"
+
+    local i color
+    for (( i = 0; i < n; i++ )); do
+        case "${PROBE_TLS[$i]}" in
+            verified)  color="$C_GREEN" ;;
+            bootstrap) color="$C_YELLOW" ;;
+            *)         color="$C_RED" ;;
+        esac
+        printf '%-30s %s%-10s%s %-7s %-20s %-9s' \
+            "${PROBE_URLS[$i]}" "$color" "${PROBE_TLS[$i]}" "$C_RESET" \
+            "${PROBE_RTT[$i]}" "${PROBE_UTC[$i]}" "${PROBE_DELTA[$i]}"
+        if [[ -n "${PROBE_NOTES[$i]}" ]]; then
+            printf ' %s%s%s' "$C_DIM" "${PROBE_NOTES[$i]}" "$C_RESET"
+        fi
+        printf '\n'
+    done
+}
+
+# Run one pass over ENDPOINT_LIST with given TLS and IP settings.
+VALID_OFFSETS=()
+VALID_SOURCES=()
+PASS_CLOCK_TLS_ERRORS=0
+PASS_UNTRUSTED_TLS_ERRORS=0
+PASS_NET_ERRORS=0
+
+query_pass() {
+    local insecure_mode="$1"
+    local ip_mode="$2"
+
+    VALID_OFFSETS=()
+    VALID_SOURCES=()
+    PASS_CLOCK_TLS_ERRORS=0
+    PASS_UNTRUSTED_TLS_ERRORS=0
+    PASS_NET_ERRORS=0
+    reset_probe_table
+
+    local url local_now utc_str delta_str tls_label
+    for url in "${ENDPOINT_LIST[@]}"; do
+        if [[ "$SHUTDOWN_REQUESTED" == true ]]; then
+            return "$RC_TEMPFAIL"
+        fi
+
+        if query_endpoint "$url" "$insecure_mode" "$ip_mode"; then
+            VALID_OFFSETS+=("$LAST_QUERY_OFFSET_CS")
+            VALID_SOURCES+=("$url")
+
+            if [[ "$DRY_RUN" == true ]]; then
+                local_now="$(LC_ALL=C date -u +%s)"
+                utc_str="$(LC_ALL=C date -u -d "@${LAST_QUERY_EPOCH}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '@%s' "$LAST_QUERY_EPOCH")"
+                delta_str="$(format_signed_sec $(( LAST_QUERY_EPOCH - local_now )))"
+                if [[ "$insecure_mode" == true ]]; then
+                    tls_label="bootstrap"
+                else
+                    tls_label="verified"
+                fi
+                PROBE_URLS+=("$url")
+                PROBE_TLS+=("$tls_label")
+                PROBE_RTT+=("$(format_centis "$LAST_QUERY_RTT_CS")")
+                PROBE_UTC+=("$utc_str")
+                PROBE_DELTA+=("$delta_str")
+                PROBE_NOTES+=("")
+            fi
+
+            # Early exit once MIN_QUORUM endpoints agree
+            if (( ${#VALID_OFFSETS[@]} >= MIN_QUORUM )); then
+                find_quorum
+                if (( QUORUM_COUNT >= MIN_QUORUM )); then
+                    break
+                fi
+            fi
+        else
+            if is_clock_plausible_tls_error "$LAST_QUERY_RC" "$LAST_QUERY_ERR"; then
+                PASS_CLOCK_TLS_ERRORS=$(( PASS_CLOCK_TLS_ERRORS + 1 ))
+                tls_label="tls-date"
+            elif is_tls_verify_error "$LAST_QUERY_RC"; then
+                PASS_UNTRUSTED_TLS_ERRORS=$(( PASS_UNTRUSTED_TLS_ERRORS + 1 ))
+                tls_label="tls-fail"
+            else
+                PASS_NET_ERRORS=$(( PASS_NET_ERRORS + 1 ))
+                tls_label="failed"
+            fi
+
+            if [[ "$DRY_RUN" == true ]]; then
+                PROBE_URLS+=("$url")
+                PROBE_TLS+=("$tls_label")
+                PROBE_RTT+=("$(format_centis "$LAST_QUERY_RTT_CS")")
+                PROBE_UTC+=("-")
+                PROBE_DELTA+=("-")
+                PROBE_NOTES+=("${LAST_QUERY_ERR:-curl rc=${LAST_QUERY_RC}}")
+            fi
+        fi
+    done
+
+    return 0
+}
+
+# Evaluate collected samples in VALID_OFFSETS / VALID_SOURCES.
+# Sets SELECTED_OFFSET_CS, SELECTED_MODE, SELECTED_SOURCES[@].
+SELECTED_OFFSET_CS=0
+SELECTED_MODE=""
+SELECTED_SOURCES=()
+
+select_consensus() {
+    local label="$1"
+    local count=${#VALID_OFFSETS[@]}
+
+    SELECTED_OFFSET_CS=0
+    SELECTED_MODE=""
+    SELECTED_SOURCES=()
+
+    if (( count == 0 )); then
+        return "$RC_TEMPFAIL"
+    fi
+
+    if (( count >= MIN_QUORUM )); then
+        find_quorum
+        if (( QUORUM_COUNT >= MIN_QUORUM )); then
+            SELECTED_OFFSET_CS="$QUORUM_OFFSET_CS"
+            SELECTED_MODE="${label}quorum (${QUORUM_COUNT}/${count} endpoints agreed)"
+            SELECTED_SOURCES=("${QUORUM_SOURCES[@]}")
+            return 0
+        else
+            log_warn "Endpoints disagreed by more than ${MAX_SKEW_SEC}s (${VALID_SOURCES[*]}). Refusing to update clock."
+            return "$RC_VERIFY_OR_QUORUM"
+        fi
+    elif (( count == 1 )) && [[ "$ALLOW_SINGLE_FALLBACK" == true ]]; then
+        SELECTED_OFFSET_CS="${VALID_OFFSETS[0]}"
+        SELECTED_MODE="${label}single-endpoint fallback (${VALID_SOURCES[0]})"
+        SELECTED_SOURCES=("${VALID_SOURCES[0]}")
+        return 0
+    else
+        log_warn "Only ${count} of ${MIN_QUORUM} required endpoints responded (${VALID_SOURCES[*]}). Refusing to update clock."
+        return "$RC_VERIFY_OR_QUORUM"
+    fi
+}
+
+# After an --insecure bootstrap, confirm via verified TLS that at least one agreeing endpoint
+# chains to a trusted CA and agrees with the newly set system clock.
+verify_post_bootstrap() {
+    local ip_mode="$1"
+    shift
+    local sources=("$@")
+
+    local saw_tls_err=false
+    local url now_epoch diff
+
+    for url in "${sources[@]}"; do
+        if query_endpoint "$url" false "$ip_mode"; then
+            now_epoch="$(LC_ALL=C date -u +%s)"
+            diff=$(( LAST_QUERY_EPOCH - now_epoch ))
+            (( diff < 0 )) && diff=$(( -diff ))
+            if (( diff <= MAX_SKEW_SEC )); then
+                log_debug "Post-bootstrap verified TLS check succeeded against $url (skew=${diff}s)."
+                return 0
+            fi
+            log_warn "Post-bootstrap verified response from $url disagreed by ${diff}s."
+            saw_tls_err=true
+        elif is_tls_verify_error "$LAST_QUERY_RC"; then
+            log_warn "Post-bootstrap TLS verification failed for $url (rc=$LAST_QUERY_RC): $LAST_QUERY_ERR"
+            saw_tls_err=true
+        else
+            log_debug "Post-bootstrap check for $url had network error (rc=$LAST_QUERY_RC); trying next endpoint."
+        fi
+    done
+
+    if [[ "$saw_tls_err" == true ]]; then
+        return "$RC_VERIFY_OR_QUORUM"
+    fi
+    return "$RC_TEMPFAIL"
+}
+
+persist_clock() {
+    if command -v fake-hwclock >/dev/null 2>&1; then
+        fake-hwclock save >/dev/null 2>&1 || true
+    fi
+    if [[ -e /dev/rtc0 ]] && command -v hwclock >/dev/null 2>&1; then
+        hwclock --systohc >/dev/null 2>&1 || true
+    fi
+    # Update systemd-timesyncd offline clock stamp if it already exists (never create root-owned file)
+    if [[ -f /var/lib/systemd/timesync/clock ]]; then
+        touch -c /var/lib/systemd/timesync/clock >/dev/null 2>&1 || true
+    fi
+}
+
+# Attempt a single HTTPS sync (inner implementation, called under flock when available).
+attempt_sync_unlocked() {
+    if [[ "$FORCE_RUN" == false && "$DRY_RUN" == false ]]; then
+        if check_native_ntp; then
+            write_stamp "ntp"
+            log_debug "Native NTP already synchronized; skipping HTTPS sync."
+            return "$RC_OK"
+        fi
+        if [[ -r "$STAMP_FILE" ]]; then
+            log_debug "Boot stamp $STAMP_FILE already present; skipping."
+            return "$RC_OK"
+        fi
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+        log_err "curl is not installed. Install it with: sudo apt update && sudo apt install -y curl"
+        return "$RC_FATAL"
+    fi
+
+    local ip_mode="default"
+    if [[ "$FORCE_IPV4" == "true" || "$FORCE_IPV4" == "auto" ]]; then
+        ip_mode="ipv4"
+    fi
+
+    # Phase 1: Verified TLS (authenticated)
+    query_pass false "$ip_mode"
+
+    # If FORCE_IPV4=auto and IPv4 got zero responses and zero TLS errors, retry allowing IPv6
+    if [[ "$FORCE_IPV4" == "auto" ]] && (( ${#VALID_OFFSETS[@]} == 0 && PASS_CLOCK_TLS_ERRORS == 0 && PASS_UNTRUSTED_TLS_ERRORS == 0 )); then
+        log_debug "IPv4 pass unreachable; retrying with default IP family (IPv4/IPv6)."
+        ip_mode="default"
+        query_pass false "$ip_mode"
+    fi
+
+    local used_bootstrap=false
+    local rc=0
+
+    if (( ${#VALID_OFFSETS[@]} > 0 )); then
+        if [[ "$DRY_RUN" == true ]]; then
+            print_probe_table
+        fi
+        select_consensus "verified TLS " || rc=$?
+        if (( rc != 0 )); then
+            return "$rc"
+        fi
+    elif (( PASS_CLOCK_TLS_ERRORS > 0 )) && [[ "$ALLOW_INSECURE_BOOTSTRAP" == true ]]; then
+        # Phase 2: Clock-skew bootstrap via --insecure, followed by mandatory verified TLS confirmation
+        log_info "Verified TLS failed (likely stale clock); attempting TLS bootstrap."
+        used_bootstrap=true
+        query_pass true "$ip_mode"
+        if [[ "$DRY_RUN" == true ]]; then
+            print_probe_table
+        fi
+        select_consensus "TLS-bootstrapped " || rc=$?
+        if (( rc != 0 )); then
+            return "$rc"
+        fi
+    elif (( PASS_UNTRUSTED_TLS_ERRORS > 0 )); then
+        if [[ "$DRY_RUN" == true ]]; then
+            print_probe_table
+        fi
+        log_warn "TLS certificate verification failed (untrusted CA, captive portal, or missing ca-certificates). Refusing to update clock."
+        return "$RC_VERIFY_OR_QUORUM"
+    elif (( PASS_CLOCK_TLS_ERRORS > 0 )); then
+        if [[ "$DRY_RUN" == true ]]; then
+            print_probe_table
+        fi
+        log_warn "TLS certificate verification failed and ALLOW_INSECURE_BOOTSTRAP=false. Refusing to update clock."
+        return "$RC_VERIFY_OR_QUORUM"
+    else
+        if [[ "$DRY_RUN" == true ]]; then
+            print_probe_table
+        fi
+        return "$RC_TEMPFAIL"
+    fi
+
+    # Compute current target epoch right before stepping
+    local now_cs chosen_epoch cur_epoch delta abs_delta
+    now_cs="$(mono_centis)"
+    chosen_epoch=$(( (now_cs + SELECTED_OFFSET_CS + 50) / 100 ))
+    cur_epoch="$(LC_ALL=C date -u +%s)"
+    delta=$(( chosen_epoch - cur_epoch ))
+    abs_delta=$delta
+    (( abs_delta < 0 )) && abs_delta=$(( -abs_delta ))
+
+    if [[ "$DRY_RUN" == true ]]; then
+        local target_str delta_fmt
+        target_str="$(LC_ALL=C date -u -d "@${chosen_epoch}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || printf '@%s' "$chosen_epoch")"
+        delta_fmt="$(format_signed_sec "$delta")"
+        log_info "DRY-RUN: Would sync via ${SELECTED_MODE} -> ${target_str} (delta: ${delta_fmt})"
+        if [[ "$used_bootstrap" == true ]]; then
+            log_info "DRY-RUN: Note — real sync would run post-bootstrap verified TLS check before accepting."
+        fi
+        return "$RC_OK"
+    fi
+
+    # Final check: if native NTP synchronized while we were querying HTTPS, defer to NTP
+    if [[ "$FORCE_RUN" == false ]] && check_native_ntp; then
+        write_stamp "ntp"
+        log_info "Native NTP synchronized during query; deferring to NTP."
+        return "$RC_OK"
+    fi
+
+    # Avoid unnecessary clock step (and RTC overwrite) if already within MIN_STEP_SEC
+    if [[ "$FORCE_RUN" == false && "$used_bootstrap" == false ]] && (( abs_delta <= MIN_STEP_SEC )); then
+        write_stamp "$chosen_epoch"
+        log_info "System clock already within ${abs_delta}s of HTTPS time (${SELECTED_MODE}); no step needed."
+        return "$RC_OK"
+    fi
+
+    local prev_epoch="$cur_epoch"
+    local step_mono_cs="$now_cs"
+
+    if ! LC_ALL=C date -u -s "@${chosen_epoch}" >/dev/null 2>&1; then
+        log_err "Failed to set system clock to @${chosen_epoch} (run with 'sudo https-time-sync ...', or use '--check' to test without sudo)."
+        return "$RC_FATAL"
+    fi
+
+    if [[ "$used_bootstrap" == true ]]; then
+        local vrc=0
+        verify_post_bootstrap "$ip_mode" "${SELECTED_SOURCES[@]}" || vrc=$?
+        if (( vrc != 0 )); then
+            local end_mono_cs elapsed_sec restore_epoch max_elapsed
+            end_mono_cs="$(mono_centis)"
+            elapsed_sec=$(( (end_mono_cs - step_mono_cs + 50) / 100 ))
+            max_elapsed=$(( MAX_TIME * (${#SELECTED_SOURCES[@]} + 2) ))
+            if (( elapsed_sec < 0 || elapsed_sec > max_elapsed )); then
+                elapsed_sec=0
+            fi
+            restore_epoch=$(( prev_epoch + elapsed_sec ))
+            LC_ALL=C date -u -s "@${restore_epoch}" >/dev/null 2>&1 || true
+            if (( vrc == RC_VERIFY_OR_QUORUM )); then
+                log_warn "Post-bootstrap TLS verification failed (possible captive portal or MITM); restored previous clock."
+            else
+                log_warn "Post-bootstrap TLS verification could not reach endpoints; restored previous clock."
+            fi
+            return "$vrc"
+        fi
+        SELECTED_MODE="${SELECTED_MODE} [verified]"
+    fi
+
+    write_stamp "$chosen_epoch"
+    persist_clock
+
+    log_info "Synced system clock via ${SELECTED_MODE} (delta: $(format_signed_sec "$delta")): $(date '+%Y-%m-%d %H:%M:%S %Z')"
+    return "$RC_OK"
+}
+
+attempt_sync() {
+    if [[ "$DRY_RUN" == false ]] && command -v flock >/dev/null 2>&1; then
+        local lock_dir
+        lock_dir="$(dirname "$LOCK_FILE")"
+        if [[ -w "$lock_dir" ]] || { [[ -e "$LOCK_FILE" && -w "$LOCK_FILE" ]]; }; then
+            local fd rc=0
+            exec {fd}>"$LOCK_FILE"
+            if flock -w 15 "$fd"; then
+                attempt_sync_unlocked || rc=$?
+                flock -u "$fd" || true
+            else
+                log_warn "Another https-time-sync instance holds $LOCK_FILE; retrying later."
+                rc=$RC_TEMPFAIL
+            fi
+            exec {fd}>&-
+            return "$rc"
+        fi
+    fi
+
+    attempt_sync_unlocked
+}
+
+detect_timezone() {
+    local tz=""
+    if command -v timedatectl >/dev/null 2>&1; then
+        tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    fi
+    if [[ -z "$tz" && -r "${ROOT_PREFIX}/etc/timezone" ]]; then
+        tz="$(tr -d '\r\n' < "${ROOT_PREFIX}/etc/timezone" 2>/dev/null || true)"
+    fi
+    if [[ -z "$tz" ]]; then
+        tz="$(date '+%Z' 2>/dev/null || printf 'unknown')"
+    fi
+    printf '%s' "$tz"
+}
+
+show_status() {
+    local ntp_status="unknown"
+    if command -v timedatectl >/dev/null 2>&1; then
+        ntp_status="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'unknown')"
+    fi
+
+    local tz_val
+    tz_val="$(detect_timezone)"
+
+    local stamp_status="not synced this boot"
+    local stamp_raw=""
+    if [[ -r "$STAMP_FILE" ]]; then
+        stamp_raw="$(tr -d '\r\n' < "$STAMP_FILE" 2>/dev/null || true)"
+        if [[ "$stamp_raw" == "ntp" ]]; then
+            stamp_status="present (deferred to native NTP)"
+        elif [[ "$stamp_raw" =~ ^[0-9]+$ ]]; then
+            local local_str utc_str
+            local_str="$(date -d "@${stamp_raw}" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || printf '@%s' "$stamp_raw")"
+            utc_str="$(LC_ALL=C date -u -d "@${stamp_raw}" '+%H:%M:%S UTC' 2>/dev/null || true)"
+            if [[ -n "$utc_str" ]]; then
+                stamp_status="present (synced ${local_str} / ${utc_str})"
+            else
+                stamp_status="present (synced ${local_str})"
+            fi
+        elif [[ -n "$stamp_raw" ]]; then
+            stamp_status="present (${stamp_raw})"
+        else
+            stamp_status="present (empty)"
+        fi
+    fi
+
+    local svc_status="systemd unavailable"
+    if command -v systemctl >/dev/null 2>&1; then
+        local enabled_state active_state
+        enabled_state="$(systemctl is-enabled https-time-sync.service 2>/dev/null || true)"
+        active_state="$(systemctl is-active https-time-sync.service 2>/dev/null || true)"
+        if [[ -z "$enabled_state" && -z "$active_state" ]]; then
+            svc_status="not installed"
+        elif [[ "$active_state" == "active" || "$active_state" == "activating" ]]; then
+            svc_status="${enabled_state:-installed}, active (waiting for network)"
+        elif [[ "$active_state" == "failed" ]]; then
+            svc_status="${enabled_state:-installed}, failed (check: journalctl -u https-time-sync.service -n 20)"
+        elif [[ -r "$STAMP_FILE" ]]; then
+            svc_status="${enabled_state:-installed}, idle (synced this boot)"
+        else
+            svc_status="${enabled_state:-installed}, ${active_state:-inactive}"
+        fi
+    fi
+
+    local hooks=()
+    if [[ -f "${ROOT_PREFIX}/etc/NetworkManager/dispatcher.d/90-https-time-sync" ]]; then
+        hooks+=("NetworkManager")
+    fi
+    if [[ -f "${ROOT_PREFIX}/lib/dhcpcd/dhcpcd-hooks/90-https-time-sync" || -f "${ROOT_PREFIX}/usr/lib/dhcpcd/dhcpcd-hooks/90-https-time-sync" ]]; then
+        hooks+=("dhcpcd")
+    fi
+    if [[ -f "${ROOT_PREFIX}/etc/networkd-dispatcher/routable.d/90-https-time-sync" ]]; then
+        hooks+=("networkd-dispatcher")
+    fi
+    local hooks_str="none"
+    if (( ${#hooks[@]} > 0 )); then
+        hooks_str="${hooks[0]}"
+        local h
+        for h in "${hooks[@]:1}"; do
+            hooks_str="${hooks_str}, ${h}"
+        done
+    fi
+
+    local persist=()
+    if command -v fake-hwclock >/dev/null 2>&1; then
+        persist+=("fake-hwclock")
+    fi
+    if [[ -e /dev/rtc0 ]] && command -v hwclock >/dev/null 2>&1; then
+        persist+=("rtc0")
+    fi
+    if [[ -f "${ROOT_PREFIX}/var/lib/systemd/timesync/clock" ]]; then
+        persist+=("timesyncd-clock")
+    fi
+    local persist_str="none"
+    if (( ${#persist[@]} > 0 )); then
+        persist_str="${persist[0]}"
+        local p
+        for p in "${persist[@]:1}"; do
+            persist_str="${persist_str}, ${p}"
+        done
+    fi
+
+    printf '%shttps-time-sync v%s%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
+    printf 'System time:      %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    printf 'UTC time:         %s\n' "$(LC_ALL=C date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    printf 'Timezone:         %s\n' "$tz_val"
+    printf 'Native NTP sync:  %s\n' "$ntp_status"
+    printf 'Boot stamp:       %s (%s)\n' "$stamp_status" "$STAMP_FILE"
+    printf 'Service state:    %s\n' "$svc_status"
+    printf 'Network hooks:    %s\n' "$hooks_str"
+    printf 'Persistence:      %s\n' "$persist_str"
+    printf 'Config file:      %s\n' "$CONFIG_FILE"
+}
+
+main() {
+    init_colors
+
+    while (( $# > 0 )); do
+        case "$1" in
+            --force|-f)         FORCE_RUN=true ;;
+            --wait|-w)          WAIT_MODE=true ;;
+            --dry-run|-n|--check) DRY_RUN=true ;;
+            --verbose|-v)       VERBOSE=true ;;
+            --status)           STATUS_MODE=true ;;
+            --config)
+                if (( $# < 2 )); then
+                    log_err "--config requires a path argument."
+                    return "$RC_USAGE"
+                fi
+                shift
+                CONFIG_FILE="$1"
+                ;;
+            --config=*)
+                CONFIG_FILE="${1#*=}"
+                ;;
+            --version|-V)
+                printf 'https-time-sync %s\n' "$VERSION"
+                return "$RC_OK"
+                ;;
+            --help|-h)
+                usage
+                return "$RC_OK"
+                ;;
+            *)
+                log_err "Unknown option: $1 (try --help)"
+                return "$RC_USAGE"
+                ;;
+        esac
+        shift
+    done
+
+    if [[ "$STATUS_MODE" == true ]]; then
+        show_status
+        return "$RC_OK"
+    fi
+
+    load_config "$CONFIG_FILE"
+    validate_config || return $?
+
+    trap handle_term TERM INT
+    trap handle_wake USR1
+
+    if [[ "$WAIT_MODE" == false ]]; then
+        local rc=0
+        attempt_sync || rc=$?
+        if (( rc == RC_TEMPFAIL )); then
+            if [[ "$VERBOSE" == true || "$DRY_RUN" == true ]]; then
+                log_info "No HTTPS endpoints reachable right now."
+            else
+                log_info "No HTTPS endpoints reachable right now (re-run with '--check' or '--verbose' to inspect per-endpoint errors)."
+            fi
+        fi
+        return "$rc"
+    fi
+
+    # Optional brief grace period on boot to let native NTP complete first
+    if [[ "$FORCE_RUN" == false ]] && (( NTP_GRACE_SEC > 0 )) && ! [[ -r "$STAMP_FILE" ]]; then
+        local ntp_enabled=""
+        if command -v timedatectl >/dev/null 2>&1; then
+            ntp_enabled="$(timedatectl show -p NTP --value 2>/dev/null || true)"
+        fi
+        if [[ "$ntp_enabled" == "yes" ]] && ! check_native_ntp; then
+            log_debug "Waiting ${NTP_GRACE_SEC}s grace period for native NTP."
+            interruptible_sleep "$NTP_GRACE_SEC"
+            if [[ "$SHUTDOWN_REQUESTED" == true ]]; then
+                return "$RC_OK"
+            fi
+        fi
+    fi
+
+    # --wait mode: retry quietly with exponential backoff until synced once, then exit completely.
+    local delay="$RETRY_INITIAL_SEC"
+    local logged_offline=false
+    local rc=0
+
+    while true; do
+        if [[ "$SHUTDOWN_REQUESTED" == true ]]; then
+            return "$RC_OK"
+        fi
+
+        WAKE_REQUESTED=false
+        rc=0
+        attempt_sync || rc=$?
+
+        if (( rc == RC_OK )); then
+            return "$RC_OK"
+        fi
+        if (( rc == RC_FATAL )); then
+            log_err "Fatal error encountered; stopping wait loop."
+            return "$rc"
+        fi
+        if [[ "$SHUTDOWN_REQUESTED" == true ]]; then
+            return "$RC_OK"
+        fi
+
+        # If a network hook signalled SIGUSR1 while attempt_sync was running, retry immediately
+        if [[ "$WAKE_REQUESTED" == true ]]; then
+            log_debug "Network wake signal received during attempt; retrying immediately."
+            delay="$RETRY_INITIAL_SEC"
+            continue
+        fi
+
+        if (( rc != RC_TEMPFAIL )); then
+            delay="$RETRY_MAX_SEC"
+        elif [[ "$logged_offline" == false ]]; then
+            log_info "Network/HTTPS not reachable yet; waiting silently until online."
+            logged_offline=true
+        fi
+
+        interruptible_sleep "$delay"
+        if [[ "$SHUTDOWN_REQUESTED" == true ]]; then
+            return "$RC_OK"
+        fi
+        if [[ "$WAKE_REQUESTED" == true ]]; then
+            log_debug "Woken by network hook; resetting backoff and retrying."
+            delay="$RETRY_INITIAL_SEC"
+        else
+            delay=$(( delay * 2 ))
+            if (( delay > RETRY_MAX_SEC )); then
+                delay="$RETRY_MAX_SEC"
+            fi
+        fi
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

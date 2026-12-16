@@ -1,0 +1,30 @@
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+[Unit]
+Description=Zero-Idle Fallback System Clock Sync over HTTPS
+Documentation=file:///usr/local/share/doc/https-time-sync/README.md
+After=network.target time-sync.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/https-time-sync --wait
+ExecReload=/bin/kill -s USR1 $MAINPID
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_SYS_TIME CAP_FOWNER
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

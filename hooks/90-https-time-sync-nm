@@ -1,0 +1,20 @@
+#!/bin/sh
+# NetworkManager dispatcher hook: if not yet synced this boot, wake up https-time-sync immediately.
+# Author: Artur Frangian
+# SPDX-License-Identifier: MIT
+
+[ -f /run/https-time-sync.stamp ] && exit 0
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+
+[ "$IFACE" = "lo" ] && exit 0
+
+case "$ACTION" in
+    up|dhcp4-change|dhcp6-change|connectivity-change)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl reload-or-restart --no-block https-time-sync.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+exit 0
