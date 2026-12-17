@@ -861,10 +861,9 @@ assert_eq "0" "$rc" "scripts/build.sh succeeds"
 
 CLI_BUNDLE="${DIST_TEST}/v2.1.3/https-time-sync-cli-v2.1.3.sh"
 GUI_BUNDLE="${DIST_TEST}/v2.1.3/HTTPS-Time-Sync-v2.1.3.desktop"
-SUMS_FILE="${DIST_TEST}/v2.1.3/SHA256SUMS.txt"
 
-if [[ -f "$CLI_BUNDLE" && -f "$GUI_BUNDLE" && -f "$SUMS_FILE" ]]; then
-    pass "build.sh outputs version-separated dist/v2.1.3/ CLI, GUI .desktop, and SHA256SUMS.txt"
+if [[ -f "$CLI_BUNDLE" && -f "$GUI_BUNDLE" ]]; then
+    pass "build.sh outputs version-separated dist/v2.1.3/ CLI and GUI .desktop bundles"
 else
     fail "build.sh did not create expected files in dist/v2.1.3/"
 fi
@@ -879,14 +878,6 @@ if ! LC_ALL=C grep -q $'\r' "$CLI_BUNDLE" && ! LC_ALL=C grep -q $'\r' "$GUI_BUND
     pass "Single-file CLI and GUI bundles contain pure LF line endings"
 else
     fail "CR bytes found in built single-file bundles"
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-    if (cd "${DIST_TEST}/v2.1.3" && sha256sum -c SHA256SUMS.txt >/dev/null 2>&1); then
-        pass "SHA256SUMS.txt verifies cleanly"
-    else
-        fail "SHA256SUMS.txt verification failed"
-    fi
 fi
 
 # Verify single-file CLI bundle executes version, check, install, status, and uninstall end-to-end

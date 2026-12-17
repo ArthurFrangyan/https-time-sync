@@ -4,7 +4,6 @@
 # Outputs:
 #   dist/v<VERSION>/https-time-sync-cli-v<VERSION>.sh    (All-in-one CLI manager)
 #   dist/v<VERSION>/HTTPS-Time-Sync-v<VERSION>.desktop   (Double-click single-file GUI app)
-#   dist/v<VERSION>/SHA256SUMS.txt                       (Release checksums)
 #
 # Author: Artur Frangian
 # SPDX-License-Identifier: MIT
@@ -335,16 +334,6 @@ EOF
 awk '{ print "#" $0 }' "$B64_FILE" >> "$GUI_OUT"
 printf '#__PAYLOAD_END__\n' >> "$GUI_OUT"
 chmod 0644 "$GUI_OUT"
-
-# ---------------------------------------------------------------------------
-# 3. Generate SHA256SUMS.txt
-# ---------------------------------------------------------------------------
-SUMS_OUT="${OUT_DIR}/SHA256SUMS.txt"
-if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum "$(basename "$CLI_OUT")" "$(basename "$GUI_OUT")" > "$SUMS_OUT")
-elif command -v shasum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && shasum -a 256 "$(basename "$CLI_OUT")" "$(basename "$GUI_OUT")" > "$SUMS_OUT")
-fi
 
 echo ""
 echo "Build complete! Versioned release artifacts in ${OUT_DIR}:"

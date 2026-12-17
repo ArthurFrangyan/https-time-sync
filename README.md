@@ -131,8 +131,7 @@ bash scripts/build.sh
 ```text
 dist/v<VERSION>/
 ├── HTTPS-Time-Sync-v<VERSION>.desktop    # Single-file double-click GUI app
-├── https-time-sync-cli-v<VERSION>.sh     # Single-file all-in-one CLI manager
-└── SHA256SUMS.txt                        # Optional SHA-256 release checksums
+└── https-time-sync-cli-v<VERSION>.sh     # Single-file all-in-one CLI manager
 ```
 
 ### Running the Offline Test Suite
