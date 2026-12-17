@@ -184,7 +184,7 @@ echo "==> Building ${GUI_OUT}..."
 # edge cases in pcmanfm/libfm (including Raspbian 10 Buster where %k may be omitted).
 BOOT_PY="${WORK_DIR}/desktop_boot.py"
 cat > "$BOOT_PY" <<PYEOF
-import base64, io, os, subprocess, sys, tarfile, tempfile, traceback
+import base64, collections, io, os, subprocess, sys, tarfile, tempfile, traceback
 from urllib.parse import unquote, urlparse
 
 FNAME = "${GUI_FNAME}"
@@ -198,7 +198,7 @@ def show_error(msg):
     except Exception:
         pass
     try:
-        subprocess.Popen(["zenity", "--error", "--title=HTTPS Time Sync", "--text=" + msg[:600]])
+        subprocess.Popen(["zenity", "--error", "--no-markup", "--title=HTTPS Time Sync", "--text=" + msg[:800]])
     except Exception:
         pass
     sys.stderr.write(msg + "\n")
@@ -212,6 +212,33 @@ def has_marker(path):
     except Exception:
         return False
 
+def bfs_find(base, max_depth, seen_dirs):
+    if not os.path.isdir(base):
+        return None
+    q = collections.deque([(base, 0)])
+    while q:
+        cur, depth = q.popleft()
+        real = os.path.realpath(cur)
+        if real in seen_dirs:
+            continue
+        seen_dirs.add(real)
+        try:
+            entries = list(os.scandir(cur))
+        except Exception:
+            continue
+        # Check exact filename first, then any .desktop file in this folder
+        for e in entries:
+            if e.name == FNAME and has_marker(e.path):
+                return e.path
+        for e in entries:
+            if e.name.endswith(".desktop") and e.name != FNAME and has_marker(e.path):
+                return e.path
+        if depth < max_depth:
+            for e in entries:
+                if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name not in ("node_modules", "__pycache__"):
+                    q.append((e.path, depth + 1))
+    return None
+
 def find_self(argv):
     extra = []
     if len(argv) > 1 and argv[1] and not argv[1].startswith("-"):
@@ -224,39 +251,34 @@ def find_self(argv):
     else:
         extra = argv[1:]
 
-    cands = [os.path.join(os.getcwd(), FNAME)]
+    cwd = os.getcwd()
     home = os.path.expanduser("~")
-    for sub in ("Desktop", "Downloads", ""):
-        cands.append(os.path.join(home, sub, FNAME) if sub else os.path.join(home, FNAME))
-    for p in cands:
+    quick = [
+        os.path.join(cwd, FNAME),
+        os.path.join(home, "Desktop", FNAME),
+        os.path.join(home, "Downloads", FNAME),
+        os.path.join(home, FNAME),
+    ]
+    for p in quick:
         if has_marker(p):
             return p, extra
 
-    roots = [
-        os.path.join(home, "Desktop"),
-        os.path.join(home, "Downloads"),
-        "/media",
-        "/run/media",
-        "/mnt",
-        home,
+    seen_dirs = set()
+    search_roots = [
+        (cwd, 5),
+        ("/media", 8),
+        ("/run/media", 8),
+        ("/mnt", 8),
+        (os.path.join(home, "Desktop"), 6),
+        (os.path.join(home, "Downloads"), 6),
+        (os.path.join(home, "Documents"), 6),
+        (home, 6),
+        ("/tmp", 4),
     ]
-    seen = set()
-    for base in roots:
-        if not os.path.isdir(base):
-            continue
-        base_depth = base.rstrip("/").count("/")
-        for root, dirs, files in os.walk(base):
-            depth = root.rstrip("/").count("/") - base_depth
-            if depth >= 3:
-                dirs[:] = []
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for fn in files:
-                if fn.endswith(".desktop"):
-                    fp = os.path.join(root, fn)
-                    if fp not in seen:
-                        seen.add(fp)
-                        if has_marker(fp):
-                            return fp, extra
+    for base, max_depth in search_roots:
+        found = bfs_find(base, max_depth, seen_dirs)
+        if found:
+            return found, extra
     return None, extra
 
 try:
@@ -264,6 +286,7 @@ try:
     if not self_path:
         raise RuntimeError(
             "Could not locate " + FNAME + " payload file.\n"
+            "argv=" + repr(sys.argv) + " cwd=" + repr(os.getcwd()) + "\n"
             "Try copying it to Desktop or Downloads and opening it again."
         )
     data = open(self_path, "rb").read()

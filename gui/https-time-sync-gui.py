@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 
 APP_NAME = "HTTPS Time Sync"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 
 # Populated automatically when bundled into a single-file release by scripts/build.sh
 EMBEDDED_PAYLOAD_B64 = ""
@@ -1075,7 +1075,7 @@ def show_fatal_error(msg):
         pass
     if shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         try:
-            subprocess.Popen(["zenity", "--error", f"--title={APP_NAME}", f"--text={msg[:600]}"])
+            subprocess.Popen(["zenity", "--error", "--no-markup", f"--title={APP_NAME}", f"--text={msg[:600]}"])
         except OSError:
             pass
     print(msg, file=sys.stderr)
