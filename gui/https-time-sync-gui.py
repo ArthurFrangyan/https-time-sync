@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 
 APP_NAME = "HTTPS Time Sync"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 
 # Populated automatically when bundled into a single-file release by scripts/build.sh
 EMBEDDED_PAYLOAD_B64 = ""
@@ -1066,6 +1066,21 @@ def run_tk_ui(controller):
     root.mainloop()
 
 
+def show_fatal_error(msg):
+    """Ensure startup errors are visible even when launched with Terminal=false."""
+    try:
+        with open("/tmp/https-time-sync-gui-launch.log", "w", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+    except OSError:
+        pass
+    if shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        try:
+            subprocess.Popen(["zenity", "--error", f"--title={APP_NAME}", f"--text={msg[:600]}"])
+        except OSError:
+            pass
+    print(msg, file=sys.stderr)
+
+
 def main():
     payload = PayloadManager()
     controller = SystemController(payload)
@@ -1107,11 +1122,10 @@ def main():
         run_tk_ui(controller)
         return 0
     except Exception as tk_err:
-        print(
+        show_fatal_error(
             f"ERROR: Could not start GUI (GTK3 error: {gtk_err}; Tkinter error: {tk_err}).\n"
             "Install GUI bindings with: sudo apt install -y python3-gi gir1.2-gtk-3.0\n"
-            "Or use the CLI version instead.",
-            file=sys.stderr,
+            "Or use the CLI version instead."
         )
         return 1
 

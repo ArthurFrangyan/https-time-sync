@@ -175,16 +175,125 @@ chmod 0755 "$CLI_OUT"
 # ---------------------------------------------------------------------------
 # 2. Build Single-File Double-Click GUI App (.desktop)
 # ---------------------------------------------------------------------------
-GUI_OUT="${OUT_DIR}/HTTPS-Time-Sync-v${VERSION}.desktop"
+GUI_FNAME="HTTPS-Time-Sync-v${VERSION}.desktop"
+GUI_OUT="${OUT_DIR}/${GUI_FNAME}"
+BUILD_ID="${VERSION}-${GIT_SHA}"
 echo "==> Building ${GUI_OUT}..."
 
+# Generate clean Python bootstrapper and base64-encode it so Exec= has zero quoting/escaping
+# edge cases in pcmanfm/libfm (including Raspbian 10 Buster where %k may be omitted).
+BOOT_PY="${WORK_DIR}/desktop_boot.py"
+cat > "$BOOT_PY" <<PYEOF
+import base64, io, os, subprocess, sys, tarfile, tempfile, traceback
+from urllib.parse import unquote, urlparse
+
+FNAME = "${GUI_FNAME}"
+MARKER = b"#__BUILD_ID__:${BUILD_ID}"
+LOG_PATH = "/tmp/https-time-sync-gui-launch.log"
+
+def show_error(msg):
+    try:
+        with open(LOG_PATH, "w") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(["zenity", "--error", "--title=HTTPS Time Sync", "--text=" + msg[:600]])
+    except Exception:
+        pass
+    sys.stderr.write(msg + "\n")
+
+def has_marker(path):
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as f:
+            return MARKER in f.read(4096)
+    except Exception:
+        return False
+
+def find_self(argv):
+    extra = []
+    if len(argv) > 1 and argv[1] and not argv[1].startswith("-"):
+        p = argv[1]
+        if p.startswith("file://"):
+            p = unquote(urlparse(p).path)
+        extra = argv[2:]
+        if has_marker(p):
+            return p, extra
+    else:
+        extra = argv[1:]
+
+    cands = [os.path.join(os.getcwd(), FNAME)]
+    home = os.path.expanduser("~")
+    for sub in ("Desktop", "Downloads", ""):
+        cands.append(os.path.join(home, sub, FNAME) if sub else os.path.join(home, FNAME))
+    for p in cands:
+        if has_marker(p):
+            return p, extra
+
+    roots = [
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "Downloads"),
+        "/media",
+        "/run/media",
+        "/mnt",
+        home,
+    ]
+    seen = set()
+    for base in roots:
+        if not os.path.isdir(base):
+            continue
+        base_depth = base.rstrip("/").count("/")
+        for root, dirs, files in os.walk(base):
+            depth = root.rstrip("/").count("/") - base_depth
+            if depth >= 3:
+                dirs[:] = []
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fn in files:
+                if fn.endswith(".desktop"):
+                    fp = os.path.join(root, fn)
+                    if fp not in seen:
+                        seen.add(fp)
+                        if has_marker(fp):
+                            return fp, extra
+    return None, extra
+
+try:
+    self_path, extra_args = find_self(sys.argv)
+    if not self_path:
+        raise RuntimeError(
+            "Could not locate " + FNAME + " payload file.\n"
+            "Try copying it to Desktop or Downloads and opening it again."
+        )
+    data = open(self_path, "rb").read()
+    raw = data.split(b"#__PAYLOAD_BEGIN__", 1)[1].split(b"#__PAYLOAD_END__", 1)[0]
+    b64 = b"".join(l.lstrip(b"#").strip() for l in raw.splitlines())
+    d = tempfile.mkdtemp(prefix="https-time-sync-")
+    tf = tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode="r:gz")
+    if hasattr(tarfile, "data_filter"):
+        tf.extractall(d, filter="data")
+    else:
+        tf.extractall(d)
+    tf.close()
+    os.environ["HTTPS_TIME_SYNC_PAYLOAD_DIR"] = d
+    os.environ["HTTPS_TIME_SYNC_CLEANUP_DIR"] = "1"
+    os.execv(sys.executable, [sys.executable, os.path.join(d, "gui", "https-time-sync-gui.py")] + extra_args)
+except Exception:
+    show_error("HTTPS Time Sync failed to start:\n\n" + traceback.format_exc())
+    sys.exit(1)
+PYEOF
+
+BOOT_B64="$(base64 "$BOOT_PY" | tr -d '\r\n')"
+
+# IMPORTANT: [Desktop Entry] MUST start at line 1, byte 0 for shared-mime-info (offset 0:32)
 cat > "$GUI_OUT" <<EOF
+[Desktop Entry]
 # HTTPS Time Sync — Single-File Double-Click GUI Manager (v${VERSION}, git:${GIT_SHA})
 # Works directly from FAT32/exFAT USB drives and ~/Downloads on Raspberry Pi OS / Linux Desktop.
 # Author: Artur Frangian
 # SPDX-License-Identifier: MIT
-
-[Desktop Entry]
+#__BUILD_ID__:${BUILD_ID}
 Type=Application
 Version=1.0
 Name=HTTPS Time Sync (v${VERSION})
@@ -194,7 +303,7 @@ Icon=preferences-system-time
 Terminal=false
 Categories=System;Settings;
 StartupNotify=true
-Exec=python3 -c "import base64,io,os,sys,tarfile,tempfile,urllib.parse; p=sys.argv[1]; p=urllib.parse.unquote(urllib.parse.urlparse(p).path) if p.startswith('file://') else p; raw=open(p,'rb').read().split(b'#__PAYLOAD_BEGIN__',1)[1].split(b'#__PAYLOAD_END__',1)[0]; b64=b''.join(l.lstrip(b'#').strip() for l in raw.splitlines()); d=tempfile.mkdtemp(prefix='https-time-sync-'); tf=tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)),mode='r:gz'); tf.extractall(d,filter='data') if hasattr(tarfile,'data_filter') else tf.extractall(d); os.environ['HTTPS_TIME_SYNC_PAYLOAD_DIR']=d; os.environ['HTTPS_TIME_SYNC_CLEANUP_DIR']='1'; os.execv(sys.executable,[sys.executable,os.path.join(d,'gui','https-time-sync-gui.py')]+sys.argv[2:])" %k
+Exec=python3 -c "import base64;exec(base64.b64decode('${BOOT_B64}'))" %k
 
 #__PAYLOAD_BEGIN__
 EOF
