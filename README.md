@@ -1,127 +1,144 @@
-# https-time-sync (Zero-Idle Edition)
+# https-time-sync
 
-Reusable, best-practice fallback clock synchronization for Raspberry Pi and Linux computers operating behind networks that block NTP (UDP/123) and plain HTTP (TCP/80).
+**Zero-idle fallback clock synchronization over HTTPS for Raspberry Pi and Linux.**
 
-Available as **two single-file editions** — a double-click **GUI app** for regular Raspberry Pi Desktop users and an all-in-one **CLI manager** for terminal, SSH, and Raspberry Pi OS Lite.
-
-## Zero-Idle Architecture
-
-- **No periodic timer (0 idle wakeups, 0 idle SD writes):** Runs once at boot, syncs the clock, writes a RAM-only marker (`/run/https-time-sync.stamp`), and exits completely. There is no 60-second timer and no background polling once synced.
-- **Silent backoff only while offline:** If the Raspberry Pi boots before internet is available on the router, the boot service sleeps quietly with exponential backoff (`5s` → `10s` → `20s` → ... → `120s`), logs offline status only once, exits cleanly on shutdown (`SIGTERM`), and terminates permanently the moment it syncs once.
-- **Instant wake on link-up (NetworkManager, `dhcpcd`, `systemd-networkd`):** Includes hooks for NetworkManager (Bookworm/Trixie), classic Raspberry Pi OS `dhcpcd` (Bullseye, including static IP configs), and `networkd-dispatcher`. Hooks wake the service via `SIGUSR1` (`reload-or-restart`) without interrupting in-flight queries, and exit immediately once `/run/https-time-sync.stamp` exists.
-- **Respects native NTP & avoids unnecessary steps:** Leaves `systemd-timesyncd` enabled (with a short configurable boot grace period), re-checks `NTPSynchronized=yes` before stepping, and skips stepping/RTC writes if the clock is already within `MIN_STEP_SEC` (default `2s`).
-- **Two-phase TLS verification (captive-portal & MITM safe):** Always attempts verified TLS first. Only if verified TLS fails due to a stale clock (e.g., cold Raspberry Pi boot) does it bootstrap via `--insecure` and immediately require a verified TLS confirmation—rolling back the clock if an untrusted CA or captive portal is detected.
-- **Monotonic-compensated median quorum & locale safety:** Queries four independent HTTPS providers (`google.com`, `deb.debian.org`, `1.1.1.1`, `apple.com`), adjusts timestamps for query latency and RTT using `/proc/uptime`, takes the median of the agreeing cluster, forces `LC_ALL=C` for non-English locales, and persists the synced time to `fake-hwclock`, hardware RTC (`/dev/rtc0`), and `/var/lib/systemd/timesync/clock`.
+Fixes wrong system clocks on networks (schools, labs, offices, firewalls) that block NTP (`UDP/123`) and plain HTTP (`TCP/80`). Syncs once at boot over HTTPS (`TCP/443`), writes a RAM-only stamp, and exits completely — **zero background polling and zero idle SD card wear**.
 
 ---
 
-## Easy Setup: Single-File Releases (Recommended)
+## Quick Start
 
-Each release provides two self-contained files in `dist/v<VERSION>/` (and on GitHub Releases) that work across **all architectures** (`armhf`, `arm64`, `x86_64`) with no extra packages required:
+Download the edition you need from the **Releases** page (or copy it onto a USB flash drive). Both are **single self-contained files** that work on any Raspberry Pi or Linux architecture (`armhf`, `arm64`, `x86_64`) with no extra packages needed.
 
-### Option 1: GUI Edition (Raspberry Pi OS / Linux Desktop — No Terminal Needed)
-1. Copy **`HTTPS-Time-Sync-v2.1.3.desktop`** to a USB flash drive or download it to your Raspberry Pi.
-2. **Double-click** the file (choose **Execute** if prompted).
-3. Click the big **`Install HTTPS Time Sync`** button *(runs automatically with passwordless `sudo` on Raspberry Pi OS, or asks for your password via `pkexec` on standard Linux)*.
-4. Done! You can open **HTTPS Time Sync** anytime later from the Raspberry Pi Start Menu (**System / Preferences**) to sync manually, test endpoints, change settings, or uninstall.
+| Edition | Best For | Release File |
+| :--- | :--- | :--- |
+| **GUI App** | Regular users on Raspberry Pi OS / Linux Desktop (no terminal) | `HTTPS-Time-Sync-v*.desktop` |
+| **CLI Manager** | Terminal, SSH, headless Raspberry Pi OS Lite, servers | `https-time-sync-cli-v*.sh` |
 
-*(Uses native GTK3 with automatic Tkinter fallback — pre-installed on Raspberry Pi OS 10 Buster through Bookworm/Trixie Desktop — and works directly from FAT32/exFAT USB drives without `chmod +x`.)*
+### Option 1: GUI App (No Terminal Needed)
+1. Copy **`HTTPS-Time-Sync-v*.desktop`** onto a USB flash drive or download it to your Raspberry Pi.
+2. **Double-click** the file *(choose **Execute** if your file manager asks)*.
+3. Click the big **`Install HTTPS Time Sync`** button.
+   *(No password needed on default Raspberry Pi OS; standard Linux desktops show the normal system password prompt.)*
+4. Done! The clock syncs automatically on every boot, and **HTTPS Time Sync** is added to your **Applications Menu** (*System / Preferences*) whenever you want to sync manually, test connection, change timezone/settings, or uninstall.
 
-### Option 2: CLI Edition (Terminal, SSH, or Raspberry Pi OS Lite)
-1. Copy **`https-time-sync-cli-v2.1.3.sh`** to your Raspberry Pi or USB drive.
-2. Run with no arguments for the interactive menu:
-   ```bash
-   bash https-time-sync-cli-v2.1.3.sh
-   ```
-   Or run direct commands non-interactively:
-   ```bash
-   sudo bash https-time-sync-cli-v2.1.3.sh install
-   sudo bash https-time-sync-cli-v2.1.3.sh install --timezone Asia/Yerevan
-   bash https-time-sync-cli-v2.1.3.sh status
-   bash https-time-sync-cli-v2.1.3.sh check
-   sudo bash https-time-sync-cli-v2.1.3.sh sync
-   sudo bash https-time-sync-cli-v2.1.3.sh uninstall --purge
-   ```
+### Option 2: CLI Manager (Terminal / SSH / Pi OS Lite)
+Run with no arguments to open the interactive menu:
+```bash
+bash https-time-sync-cli-v*.sh
+```
 
----
-
-## Deploying From Source Repository
-
-1. Clone this repository or copy the folder onto a USB flash drive.
-   *(Tip: Pre-edit `etc/https-time-sync.conf` once on the USB drive—for example setting `TIMEZONE="Asia/Yerevan"`—so every Pi receives your settings automatically.)*
-2. Run the installer:
-   ```bash
-   sudo bash install.sh
-   ```
-   Useful installer flags:
-   - `bash install.sh --dry-run` — preview what will be installed, updated, or migrated (no `sudo` needed)
-   - `sudo bash install.sh --timezone Asia/Yerevan` — override timezone during install/update
-   - `sudo bash install.sh --update-config` — replace `/etc/https-time-sync.conf` with the package template (backs up existing file to `.bak`)
-   - `sudo bash install.sh --with-gui` / `--no-gui` — force or skip installing the desktop GUI & Start Menu launcher
-   - `sudo bash install.sh --no-sync` — install/update without running an immediate sync
-
-*(Works on FAT32/exFAT USB drives, automatically strips Windows CRLF endings, smart-migrates older `/etc/https-time-sync.conf` files while preserving custom settings and backing up to `.bak`, clearly logs fresh installs vs. updates with version info, and cleans up legacy timer/cron versions.)*
+Or run commands directly (non-interactive):
+```bash
+sudo bash https-time-sync-cli-v*.sh install
+sudo bash https-time-sync-cli-v*.sh install --timezone Asia/Yerevan
+bash https-time-sync-cli-v*.sh status
+bash https-time-sync-cli-v*.sh check
+sudo bash https-time-sync-cli-v*.sh sync
+sudo bash https-time-sync-cli-v*.sh uninstall --purge
+```
 
 ---
 
-## Building Versioned Release Bundles
+## Key Features
 
-Build self-contained single-file artifacts into `dist/v<VERSION>/` (version-separated and `.gitignore`d):
+- **Zero-Idle Design:** No 60-second timer and no idle wakeups. Syncs once per boot, writes `/run/https-time-sync.stamp` in RAM, and exits cleanly.
+- **Offline Boot Friendly:** If the Pi powers on before the router is online, it waits silently with exponential backoff (`5s` → `10s` → ... → `120s`) and wakes immediately when Ethernet/Wi-Fi connects.
+- **Captive-Portal & MITM Safe:** Uses verified HTTPS first; only bootstraps from a severely stale clock when needed, then requires a verified TLS confirmation (rolling back the clock if an untrusted CA or captive portal intercepts traffic).
+- **Respects Native NTP & Hardware RTCs:** Yields automatically when standard NTP works (`NTPSynchronized=yes`) and skips stepping the clock if it is already accurate within `2s`.
+- **Smart Upgrades:** Re-running the installer detects existing installations, backs up `/etc/https-time-sync.conf` to `.bak`, preserves your custom settings (like timezone and endpoints), adds new options, and cleans up legacy timer/cron versions.
+
+<details>
+<summary><strong>Technical & Architecture Details</strong></summary>
+
+- **Quorum & Accuracy:** Queries four independent HTTPS infrastructures (`google.com`, `deb.debian.org`, `1.1.1.1`, `apple.com`), compensates for query latency and RTT using `/proc/uptime`, requires provider agreement within `MAX_SKEW_SEC` (`60s`), and picks the cluster median. `1.1.1.1` also allows recovery if local DNSSEC fails due to a stale clock.
+- **Two-Phase TLS Verification:** Phase 1 runs strict verified TLS (`--proto =https`). Only if verified TLS fails with a clock-plausible certificate error (`ALLOW_INSECURE_BOOTSTRAP=true`) does Phase 2 read quorum time with `--insecure`, step the clock, and immediately verify a trusted CA chain against the agreeing endpoints — restoring the previous clock if verification fails.
+- **Instant Link-Up Wake:** Hooks for NetworkManager, `dhcpcd` (including static IP setups), and `networkd-dispatcher` wake the waiting service via `systemctl reload-or-restart` (`SIGUSR1`), resetting backoff without killing in-flight requests or tripping `StartLimitBurst`.
+- **Offline Clock Persistence:** Persists synced time to `fake-hwclock`, hardware RTC (`/dev/rtc0`), and `/var/lib/systemd/timesync/clock` (if present), and clamps `MAX_VALID_YEAR` to `2037` on 32-bit `time_t` systems.
+- **Hardened systemd Unit:** Runs with `CapabilityBoundingSet=CAP_SYS_TIME CAP_FOWNER`, `NoNewPrivileges=yes`, `ProtectSystem=yes`, `PrivateTmp=yes`, `ProtectHome=yes`, and restricted address families/namespaces.
+
+</details>
+
+---
+
+## Everyday Commands & Uninstalling
+
+Once installed, `https-time-sync` is available directly on your `PATH`:
+
+| Task | Command |
+| :--- | :--- |
+| Check clock, NTP, boot stamp, service & hooks | `https-time-sync --status` |
+| Test HTTPS endpoints (table of RTT & delta, no changes) | `https-time-sync --check` |
+| Force an immediate sync | `sudo https-time-sync --force --verbose` |
+| Open the desktop GUI manager | `https-time-sync-gui` *(or Applications Menu)* |
+| View installed version | `https-time-sync --version` |
+| View recent logs / warnings only | `journalctl -u https-time-sync.service -n 20` *(add `-p warning`)* |
+| Edit configuration | `sudo nano /etc/https-time-sync.conf` |
+| Uninstall (keeping settings) | Open GUI → **Uninstall**, or `sudo bash /usr/local/share/https-time-sync/uninstall.sh` |
+| Uninstall completely (including config) | `sudo bash /usr/local/share/https-time-sync/uninstall.sh --purge` |
+
+*(A full commented configuration reference is always kept at `/usr/local/share/doc/https-time-sync/https-time-sync.conf.example`.)*
+
+---
+
+## Compatibility
+
+| Category | Supported |
+| :--- | :--- |
+| **Raspberry Pi OS** | 10 (Buster), 11 (Bullseye), 12 (Bookworm), 13 (Trixie) — Desktop & Lite |
+| **Other Linux** | Debian, Ubuntu, and systemd-based distributions |
+| **Hardware / Arch** | Raspberry Pi Zero / 2 / 3 / 4 / 400 / 5 & Linux PCs (`armhf`, `arm64`, `x86_64`) |
+| **Network Managers** | NetworkManager, `dhcpcd` (DHCP & static IP), `systemd-networkd` (`networkd-dispatcher`) |
+| **USB Deployment** | FAT32 / exFAT USB drives (works without `chmod +x`, strips Windows CRLF automatically) |
+
+---
+
+## Quick FAQ
+
+- **What if the Raspberry Pi is offline during installation?**  
+  Installation still completes cleanly and starts the background wait service — the clock will sync automatically the moment internet connects.
+- **What if standard NTP works on another network later?**  
+  Native `systemd-timesyncd` stays enabled. Whenever NTP succeeds (`NTPSynchronized=yes`), `https-time-sync` exits immediately without touching the clock.
+- **How do I update an already-installed Pi?**  
+  Open the newer GUI `.desktop` file and click **`Update`**, or run `sudo bash https-time-sync-cli-v*.sh install`. Your existing settings are migrated and preserved automatically (with a `.bak` backup).
+
+---
+
+## For Lab Admins & Developers
+
+### Deploying Directly From Source (Multi-Pi USB Rollout)
+Pre-edit `etc/https-time-sync.conf` once on your USB drive (for example setting `TIMEZONE="Asia/Yerevan"`), then run on each Pi:
+
+```bash
+sudo bash install.sh
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--dry-run`, `-n` | Preview install, update, or config migration without modifying the system *(no `sudo` needed)* |
+| `--timezone TZ` | Set system timezone during install/update (e.g. `--timezone Asia/Yerevan`) |
+| `--update-config` | Replace `/etc/https-time-sync.conf` with the package template (backs up old file to `.bak`) |
+| `--with-gui` / `--no-gui` | Force or skip installing the desktop GUI & Applications Menu launcher |
+| `--no-sync` | Skip the immediate sync at the end of installation |
+
+### Building Versioned Single-File Releases
+All release bundles are built from the modular source tree into version-separated folders under `dist/v<VERSION>/` (gitignored):
 
 ```bash
 bash scripts/build.sh
 ```
 
-Outputs:
 ```text
-dist/v2.1.3/
-├── HTTPS-Time-Sync-v2.1.3.desktop    # Single-file double-click GUI app
-├── https-time-sync-cli-v2.1.3.sh    # Single-file all-in-one CLI manager
-└── SHA256SUMS.txt                   # SHA-256 release checksums
+dist/v<VERSION>/
+├── HTTPS-Time-Sync-v<VERSION>.desktop    # Single-file double-click GUI app
+├── https-time-sync-cli-v<VERSION>.sh     # Single-file all-in-one CLI manager
+└── SHA256SUMS.txt                        # Optional SHA-256 release checksums
 ```
 
----
-
-## Useful Installed Commands
-
-- **Check clock, NTP, boot stamp, service, and hooks (no `sudo` needed):**
-  ```bash
-  https-time-sync --status
-  ```
-- **Test HTTPS endpoints and see per-endpoint RTT/delta without changing the clock:**
-  ```bash
-  https-time-sync --check
-  ```
-- **Force an immediate sync manually:**
-  ```bash
-  sudo https-time-sync --force --verbose
-  ```
-- **Open the desktop GUI from terminal (if installed):**
-  ```bash
-  https-time-sync-gui
-  ```
-- **Check installed version:**
-  ```bash
-  https-time-sync --version
-  ```
-- **Inspect sync logs (or filter warnings/errors):**
-  ```bash
-  journalctl -u https-time-sync.service -n 20
-  journalctl -u https-time-sync.service -p warning
-  ```
-- **Edit settings:**
-  ```bash
-  sudo nano /etc/https-time-sync.conf
-  ```
-  *(A full commented template is kept at `/usr/local/share/doc/https-time-sync/https-time-sync.conf.example`.)*
-- **Run the automated test suite:**
-  ```bash
-  bash tests/test_https_time_sync.sh
-  ```
-- **Uninstall completely:**
-  ```bash
-  sudo bash uninstall.sh --purge
-  ```
+### Running the Offline Test Suite
+```bash
+bash tests/test_https_time_sync.sh
+```
 
 ---
 
