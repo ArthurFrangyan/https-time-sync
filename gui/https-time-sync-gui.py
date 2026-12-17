@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 
 APP_NAME = "HTTPS Time Sync"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 
 # Populated automatically when bundled into a single-file release by scripts/build.sh
 EMBEDDED_PAYLOAD_B64 = ""
@@ -183,6 +183,19 @@ class SystemController:
 
     def __init__(self, payload):
         self.payload = payload
+        self._nopasswd_sudo = None
+
+    def has_passwordless_sudo(self):
+        if self._nopasswd_sudo is not None:
+            return self._nopasswd_sudo
+        if ROOT_PREFIX or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self._nopasswd_sudo = True
+        elif shutil.which("sudo"):
+            rc, _ = _run_capture(["sudo", "-n", "true"], timeout=3)
+            self._nopasswd_sudo = (rc == 0)
+        else:
+            self._nopasswd_sudo = False
+        return self._nopasswd_sudo
 
     def get_state(self):
         bin_path = pjoin("/usr/local/bin/https-time-sync")
@@ -284,6 +297,7 @@ class SystemController:
             "ntp_synced": ntp_synced,
             "stamp_text": stamp_text,
             "service_state": service_state,
+            "passwordless_sudo": self.has_passwordless_sudo(),
             "config": config,
             "config_path": conf_path,
         }
@@ -314,6 +328,9 @@ class SystemController:
     def _wrap_privileged(self, cmd):
         if ROOT_PREFIX or (hasattr(os, "geteuid") and os.geteuid() == 0):
             return cmd
+        # Prefer passwordless sudo when available (default on Raspberry Pi OS)
+        if self.has_passwordless_sudo():
+            return ["sudo", "-n"] + cmd
         if shutil.which("pkexec"):
             return ["pkexec"] + cmd
         if shutil.which("sudo"):
@@ -322,6 +339,7 @@ class SystemController:
 
     def _run_action(self, cmd, privileged=False, timeout=180):
         full_cmd = self._wrap_privileged(cmd) if privileged else cmd
+        used_pkexec = bool(full_cmd and full_cmd[0] == "pkexec")
         env = os.environ.copy()
         env["NO_COLOR"] = "1"
         try:
@@ -340,7 +358,7 @@ class SystemController:
             return False, f"Failed to execute command: {exc}", ""
 
         output = (proc.stdout or "").strip()
-        if privileged and proc.returncode in (126, 127) and shutil.which("pkexec"):
+        if used_pkexec and proc.returncode in (126, 127):
             return False, "Cancelled — authentication was dismissed. No changes were made.", output
 
         return proc.returncode == 0, "", output
@@ -672,10 +690,15 @@ def run_gtk_ui(controller):
             if mode == "not_installed":
                 self.status_badge.set_markup("<b>Status:</b> Not installed yet")
                 self.primary_btn.set_label(f"Install HTTPS Time Sync (v{st['bundled_version']})")
-                self.primary_hint.set_text(
-                    "Installs automatic background clock sync and adds this app to your menu. "
-                    "You will be asked for your password once."
-                )
+                if st.get("passwordless_sudo"):
+                    self.primary_hint.set_text(
+                        "Installs automatic background clock sync and adds this app to your menu."
+                    )
+                else:
+                    self.primary_hint.set_text(
+                        "Installs automatic background clock sync and adds this app to your menu. "
+                        "You will be asked for your password once."
+                    )
                 self.tools_bar.hide()
                 self.more_expander.show()
                 self.btn_more_uninstall.hide()

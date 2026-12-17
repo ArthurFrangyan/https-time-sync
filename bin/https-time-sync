@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-readonly VERSION="2.1.2"
+readonly VERSION="2.1.3"
 
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 CONFIG_FILE="${ROOT_PREFIX}/etc/https-time-sync.conf"

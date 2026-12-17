@@ -20,27 +20,27 @@ Available as **two single-file editions** — a double-click **GUI app** for reg
 Each release provides two self-contained files in `dist/v<VERSION>/` (and on GitHub Releases) that work across **all architectures** (`armhf`, `arm64`, `x86_64`) with no extra packages required:
 
 ### Option 1: GUI Edition (Raspberry Pi OS / Linux Desktop — No Terminal Needed)
-1. Copy **`HTTPS-Time-Sync-v2.1.2.desktop`** to a USB flash drive or download it to your Raspberry Pi.
+1. Copy **`HTTPS-Time-Sync-v2.1.3.desktop`** to a USB flash drive or download it to your Raspberry Pi.
 2. **Double-click** the file (choose **Execute** if prompted).
-3. Click the big **`Install HTTPS Time Sync`** button and enter your password when asked.
+3. Click the big **`Install HTTPS Time Sync`** button *(runs automatically with passwordless `sudo` on Raspberry Pi OS, or asks for your password via `pkexec` on standard Linux)*.
 4. Done! You can open **HTTPS Time Sync** anytime later from the Raspberry Pi Start Menu (**System / Preferences**) to sync manually, test endpoints, change settings, or uninstall.
 
 *(Uses native GTK3 with automatic Tkinter fallback — pre-installed on Raspberry Pi OS 10 Buster through Bookworm/Trixie Desktop — and works directly from FAT32/exFAT USB drives without `chmod +x`.)*
 
 ### Option 2: CLI Edition (Terminal, SSH, or Raspberry Pi OS Lite)
-1. Copy **`https-time-sync-cli-v2.1.2.sh`** to your Raspberry Pi or USB drive.
+1. Copy **`https-time-sync-cli-v2.1.3.sh`** to your Raspberry Pi or USB drive.
 2. Run with no arguments for the interactive menu:
    ```bash
-   bash https-time-sync-cli-v2.1.2.sh
+   bash https-time-sync-cli-v2.1.3.sh
    ```
    Or run direct commands non-interactively:
    ```bash
-   sudo bash https-time-sync-cli-v2.1.2.sh install
-   sudo bash https-time-sync-cli-v2.1.2.sh install --timezone Asia/Yerevan
-   bash https-time-sync-cli-v2.1.2.sh status
-   bash https-time-sync-cli-v2.1.2.sh check
-   sudo bash https-time-sync-cli-v2.1.2.sh sync
-   sudo bash https-time-sync-cli-v2.1.2.sh uninstall --purge
+   sudo bash https-time-sync-cli-v2.1.3.sh install
+   sudo bash https-time-sync-cli-v2.1.3.sh install --timezone Asia/Yerevan
+   bash https-time-sync-cli-v2.1.3.sh status
+   bash https-time-sync-cli-v2.1.3.sh check
+   sudo bash https-time-sync-cli-v2.1.3.sh sync
+   sudo bash https-time-sync-cli-v2.1.3.sh uninstall --purge
    ```
 
 ---
@@ -74,9 +74,9 @@ bash scripts/build.sh
 
 Outputs:
 ```text
-dist/v2.1.2/
-├── HTTPS-Time-Sync-v2.1.2.desktop    # Single-file double-click GUI app
-├── https-time-sync-cli-v2.1.2.sh    # Single-file all-in-one CLI manager
+dist/v2.1.3/
+├── HTTPS-Time-Sync-v2.1.3.desktop    # Single-file double-click GUI app
+├── https-time-sync-cli-v2.1.3.sh    # Single-file all-in-one CLI manager
 └── SHA256SUMS.txt                   # SHA-256 release checksums
 ```
 
