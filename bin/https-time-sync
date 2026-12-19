@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-readonly VERSION="2.3.0"
+readonly VERSION="2.3.1"
 
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 CONFIG_FILE="${ROOT_PREFIX}/etc/https-time-sync.conf"
@@ -45,6 +45,7 @@ STATUS_MODE=false
 readonly RC_OK=0
 readonly RC_VERIFY_OR_QUORUM=1
 readonly RC_USAGE=2
+readonly RC_PERMISSION=3
 readonly RC_FATAL=69
 readonly RC_TEMPFAIL=75
 readonly RC_INTERRUPTED=130
@@ -163,7 +164,7 @@ Examples:
   sudo https-time-sync sync -f -v     Force an immediate verbose clock sync
 
 Exit Codes:
-  0 = OK   1 = Verify/Quorum Error   2 = Usage   69 = Fatal   75 = Offline/TempFail   130 = Ctrl+C
+  0 = OK   1 = Verify/Quorum Error   2 = Usage   3 = Needs sudo   69 = Fatal   75 = Offline/TempFail   130 = Ctrl+C
 EOF
 }
 
@@ -1303,7 +1304,25 @@ show_status() {
     printf 'Config file:      %s\n' "$CONFIG_FILE"
 }
 
+has_clock_privilege() {
+    if [[ "${EUID}" -eq 0 ]]; then
+        return 0
+    fi
+    # Allow hardened non-root services that hold CAP_SYS_TIME (bit 25 in CapEff)
+    if [[ -r /proc/self/status ]]; then
+        local cap_hex=""
+        cap_hex="$(awk '/^CapEff:/{print $2; exit}' /proc/self/status 2>/dev/null || true)"
+        if [[ "$cap_hex" =~ ^[0-9a-fA-F]+$ ]]; then
+            if (( (16#$cap_hex & (1 << 25)) != 0 )); then
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
 main() {
+    local orig_argv=("$@")
     # Expand POSIX combined short flags (e.g. -fv -> -f -v, -nv -> -n -v) before parsing
     local expanded=()
     local arg j ch end_opts=false
@@ -1418,6 +1437,31 @@ main() {
     if [[ "$STATUS_MODE" == true ]]; then
         show_status
         return "$RC_OK"
+    fi
+
+    # Fail fast on live system if modifying the clock without root/CAP_SYS_TIME (never blocks scripts)
+    if [[ "$DRY_RUN" == false && -z "$ROOT_PREFIX" && -z "${HTTPS_TIME_SYNC_STAMP_FILE:-}" ]] && ! has_clock_privilege; then
+        local prog_name="https-time-sync"
+        local sudo_hint="sudo ${prog_name}"
+        local a
+        for a in ${orig_argv[@]+"${orig_argv[@]}"}; do
+            sudo_hint+=" $(printf '%q' "$a")"
+        done
+        log_err "Administrator privileges required to set the system clock (not running as root)."
+        printf '  Fix: %s\n' "$sudo_hint" >&2
+        printf "  Tip: Run '%s check' or '%s status' without sudo (read-only).\n" "$prog_name" "$prog_name" >&2
+        if [[ -t 0 && -t 1 && "$QUIET" == false && "$JSON_OUTPUT" == false ]] && command -v sudo >/dev/null 2>&1; then
+            local ans=""
+            printf 'Re-run this command with sudo now? [Y/n]: ' >&2
+            if read -r ans; then
+                case "${ans,,}" in
+                    ""|y|yes)
+                        exec sudo "$0" ${orig_argv[@]+"${orig_argv[@]}"}
+                        ;;
+                esac
+            fi
+        fi
+        return "$RC_PERMISSION"
     fi
 
     load_config "$CONFIG_FILE"

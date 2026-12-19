@@ -23,7 +23,7 @@ import time
 from datetime import datetime, timezone
 
 APP_NAME = "HTTPS Time Sync"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 
 DEFAULT_LANG = "en"
 LANG_OPTIONS = (

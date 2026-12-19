@@ -8,6 +8,8 @@ set -euo pipefail
 ORIG_ARGS=("$@")
 PURGE=false
 DRY_RUN=false
+ASSUME_YES=false
+QUIET=false
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 
 C_BOLD=""
@@ -47,7 +49,11 @@ while (( $# > 0 )); do
         --dry-run|-n)
             DRY_RUN=true
             ;;
-        --yes|-y|-q|--quiet)
+        --yes|-y)
+            ASSUME_YES=true
+            ;;
+        -q|--quiet)
+            QUIET=true
             ;;
         --no-color)
             C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_RESET=""
@@ -76,12 +82,23 @@ while (( $# > 0 )); do
 done
 
 if [[ "$DRY_RUN" == false && -z "$ROOT_PREFIX" && "${EUID}" -ne 0 ]]; then
-    if (( ${#ORIG_ARGS[@]} > 0 )); then
-        printf '%sERROR:%s Please run as root: sudo bash uninstall.sh %s\n' "$C_RED" "$C_RESET" "${ORIG_ARGS[*]}" >&2
-    else
-        printf '%sERROR:%s Please run as root: sudo bash uninstall.sh\n' "$C_RED" "$C_RESET" >&2
+    sudo_hint="sudo bash $0"
+    for _a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do
+        sudo_hint+=" $(printf '%q' "$_a")"
+    done
+    printf '%sERROR:%s Administrator privileges required to uninstall system service & files.\n' "$C_RED" "$C_RESET" >&2
+    printf '  Fix: %s\n' "$sudo_hint" >&2
+    printf '  Tip: Add -n (--dry-run) to preview safely without sudo.\n' >&2
+    if [[ -t 0 && -t 1 && "$ASSUME_YES" == false && "$QUIET" == false ]] && command -v sudo >/dev/null 2>&1; then
+        _ans=""
+        printf 'Re-run with sudo now? [Y/n]: ' >&2
+        if read -r _ans; then
+            case "${_ans,,}" in
+                ""|y|yes) exec sudo bash "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} ;;
+            esac
+        fi
     fi
-    exit 1
+    exit 3
 fi
 
 if [[ "$DRY_RUN" == true ]]; then

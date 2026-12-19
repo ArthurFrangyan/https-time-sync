@@ -84,10 +84,18 @@ run_privileged() {
     if [[ -n "$ROOT_PREFIX" || "${EUID}" -eq 0 ]]; then
         "$@"
     elif command -v sudo >/dev/null 2>&1; then
-        sudo "$@"
+        if [[ -t 0 ]]; then
+            sudo "$@"
+        elif sudo -n true 2>/dev/null; then
+            sudo -n "$@"
+        else
+            printf '%sERROR:%s Administrator privileges required (non-interactive shell cannot prompt for sudo).\n' "$C_RED" "$C_RESET" >&2
+            printf '  Fix: sudo bash %s ...\n' "$(basename "${HTTPS_TIME_SYNC_INVOKED_AS:-$0}")" >&2
+            return 3
+        fi
     else
-        printf '%sERROR:%s Root privileges are required (sudo not found).\n' "$C_RED" "$C_RESET" >&2
-        return 1
+        printf '%sERROR:%s Administrator privileges required (sudo not found).\n' "$C_RED" "$C_RESET" >&2
+        return 3
     fi
 }
 

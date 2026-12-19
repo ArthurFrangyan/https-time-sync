@@ -11,6 +11,8 @@ ORIG_ARGS=("$@")
 CLI_TIMEZONE=""
 NO_SYNC=false
 DRY_RUN=false
+ASSUME_YES=false
+QUIET=false
 UPDATE_CONFIG=false
 GUI_MODE="auto"
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
@@ -82,7 +84,11 @@ while (( $# > 0 )); do
         --no-sync)
             NO_SYNC=true
             ;;
-        --yes|-y|--quiet|-q)
+        --yes|-y)
+            ASSUME_YES=true
+            ;;
+        --quiet|-q)
+            QUIET=true
             ;;
         --no-color)
             C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
@@ -114,12 +120,23 @@ while (( $# > 0 )); do
 done
 
 if [[ "$DRY_RUN" == false && -z "$ROOT_PREFIX" && "${EUID}" -ne 0 ]]; then
-    if (( ${#ORIG_ARGS[@]} > 0 )); then
-        printf '%sERROR:%s Please run as root: sudo bash install.sh %s\n' "$C_RED" "$C_RESET" "${ORIG_ARGS[*]}" >&2
-    else
-        printf '%sERROR:%s Please run as root: sudo bash install.sh\n' "$C_RED" "$C_RESET" >&2
+    sudo_hint="sudo bash $0"
+    for _a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do
+        sudo_hint+=" $(printf '%q' "$_a")"
+    done
+    printf '%sERROR:%s Administrator privileges required to install system service & hooks.\n' "$C_RED" "$C_RESET" >&2
+    printf '  Fix: %s\n' "$sudo_hint" >&2
+    printf '  Tip: Add -n (--dry-run) to preview safely without sudo.\n' >&2
+    if [[ -t 0 && -t 1 && "$ASSUME_YES" == false && "$QUIET" == false ]] && command -v sudo >/dev/null 2>&1; then
+        _ans=""
+        printf 'Re-run with sudo now? [Y/n]: ' >&2
+        if read -r _ans; then
+            case "${_ans,,}" in
+                ""|y|yes) exec sudo bash "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} ;;
+            esac
+        fi
     fi
-    exit 1
+    exit 3
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
