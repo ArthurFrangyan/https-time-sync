@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-readonly VERSION="2.1.3"
+readonly VERSION="2.2.0"
 
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 CONFIG_FILE="${ROOT_PREFIX}/etc/https-time-sync.conf"
@@ -36,6 +36,9 @@ FORCE_RUN=false
 WAIT_MODE=false
 DRY_RUN=false
 VERBOSE=false
+QUIET=false
+JSON_OUTPUT=false
+COLOR_MODE="auto"
 STATUS_MODE=false
 
 # Return codes
@@ -44,6 +47,7 @@ readonly RC_VERIFY_OR_QUORUM=1
 readonly RC_USAGE=2
 readonly RC_FATAL=69
 readonly RC_TEMPFAIL=75
+readonly RC_INTERRUPTED=130
 
 # TTY-aware terminal colors (plain text in systemd journal, pipes, or when NO_COLOR is set)
 C_BOLD=""
@@ -55,7 +59,17 @@ C_DIM=""
 C_RESET=""
 
 init_colors() {
-    if [[ -t 1 && -z "${NO_COLOR:-}" && -z "${JOURNAL_STREAM:-}" && "${TERM:-}" != "dumb" ]]; then
+    C_BOLD=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_RED=""
+    C_CYAN=""
+    C_DIM=""
+    C_RESET=""
+    if [[ "$COLOR_MODE" == "never" || "$JSON_OUTPUT" == true ]]; then
+        return 0
+    fi
+    if [[ "$COLOR_MODE" == "always" ]] || { [[ -t 1 && -z "${NO_COLOR:-}" && -z "${JOURNAL_STREAM:-}" && "${TERM:-}" != "dumb" ]]; }; then
         C_BOLD=$'\033[1m'
         C_GREEN=$'\033[32m'
         C_YELLOW=$'\033[33m'
@@ -66,10 +80,27 @@ init_colors() {
     fi
 }
 
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
 log_emit() {
     local level="$1"
     shift
     local msg="$*"
+
+    if [[ "$QUIET" == true && "$level" != "ERROR" ]]; then
+        return 0
+    fi
+    if [[ "$JSON_OUTPUT" == true && "$level" != "ERROR" ]]; then
+        return 0
+    fi
 
     if [[ -n "${JOURNAL_STREAM:-}" ]]; then
         case "$level" in
@@ -99,21 +130,147 @@ log_debug() {
 
 usage() {
     cat <<EOF
-Usage: https-time-sync [OPTIONS]
+Usage: https-time-sync [COMMAND] [OPTIONS]
 
 Zero-idle fallback system clock synchronization over HTTPS Date headers (v${VERSION}).
+
+Commands:
+  sync                  Sync system clock once (default when no command is given)
+  status                Show clock, NTP, boot stamp, service, and hook status
+  check                 Query HTTPS endpoints without modifying clock or stamp
+  completion bash       Print Bash tab-completion script
+  help [COMMAND]        Show help for https-time-sync or a command
 
 Options:
   -f, --force           Force sync even if already synced, NTP active, or skew <= MIN_STEP_SEC
   -w, --wait            Retry with exponential backoff until synced once, then exit
-  -n, --dry-run,        Query endpoints and display a per-endpoint table without modifying
-      --check           the clock or boot stamp (no sudo required)
+  -n, --dry-run,        Query endpoints without modifying the clock or boot stamp
+      --check           (alias for 'check'; no sudo required)
+      --status          Alias for 'status'
+      --json            Emit machine-readable JSON on stdout (for 'status' / 'check')
+  -q, --quiet           Suppress non-error output
   -v, --verbose         Log detailed per-endpoint results, RTT, and curl error details
-      --status          Show human-readable clock, NTP, stamp, service, and hook status
+      --color=MODE      Color output: auto, always, or never (respects NO_COLOR)
+      --no-color        Disable ANSI colors (same as --color=never)
       --config PATH     Use an alternate configuration file (default: /etc/https-time-sync.conf)
   -V, --version         Print version and exit
   -h, --help            Show this help message and exit
+
+Examples:
+  https-time-sync status              Check clock, NTP, service, and hook status
+  https-time-sync status --json       Machine-readable JSON status for scripts
+  https-time-sync check               Test HTTPS endpoints without sudo
+  sudo https-time-sync sync -f -v     Force an immediate verbose clock sync
+
+Exit Codes:
+  0 = OK   1 = Verify/Quorum Error   2 = Usage   69 = Fatal   75 = Offline/TempFail   130 = Ctrl+C
 EOF
+}
+
+usage_subcommand() {
+    local topic="$1"
+    case "$topic" in
+        sync)
+            cat <<'EOF'
+Usage: https-time-sync sync [OPTIONS]
+
+Synchronize the system clock from HTTPS Date headers.
+
+Options:
+  -f, --force       Force sync even if already synced or NTP is active
+  -w, --wait        Wait silently with exponential backoff until online
+  -n, --dry-run     Preview endpoints without changing the clock
+  -q, --quiet       Suppress non-error output
+  -v, --verbose     Show detailed endpoint & RTT logs
+      --config PATH Alternate config file
+EOF
+            ;;
+        status)
+            cat <<'EOF'
+Usage: https-time-sync status [--json] [--no-color] [--config PATH]
+
+Show system clock, timezone, native NTP state, boot stamp, service, and network hooks.
+EOF
+            ;;
+        check)
+            cat <<'EOF'
+Usage: https-time-sync check [--json] [-v|--verbose] [--no-color] [--config PATH]
+
+Query configured HTTPS endpoints and print RTT, delta, and consensus without modifying the clock.
+EOF
+            ;;
+        completion)
+            cat <<'EOF'
+Usage: https-time-sync completion bash
+
+Print a Bash tab-completion script to stdout.
+EOF
+            ;;
+        *)
+            usage
+            ;;
+    esac
+}
+
+print_bash_completion() {
+    cat <<'EOF'
+# Bash completion for https-time-sync
+_https_time_sync_completions() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    local cmds="sync status check completion help"
+    local opts="-f --force -w --wait -n --dry-run --check --status --json -q --quiet -v --verbose --color --no-color --config -V --version -h --help"
+
+    if [[ "$COMP_CWORD" -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds $opts" -- "$cur") )
+        return 0
+    fi
+    case "$prev" in
+        --config)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --color)
+            COMPREPLY=( $(compgen -W "auto always never" -- "$cur") )
+            return 0
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash" -- "$cur") )
+            return 0
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+            return 0
+            ;;
+    esac
+    COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+}
+complete -F _https_time_sync_completions https-time-sync
+EOF
+}
+
+suggest_unknown_arg() {
+    local bad="$1"
+    local guess=""
+    case "${bad,,}" in
+        stat*|staus*|sttus*|--stat*) guess="status" ;;
+        chk*|chek*|chekc*|--chk*)    guess="check" ;;
+        syn*|snc*|--syn*)            guess="sync" ;;
+        hlp*|hep*)                   guess="help" ;;
+        comp*|bash*)                 guess="completion" ;;
+        --forc*|--froce*)            guess="--force" ;;
+        --verb*|--veb*)              guess="--verbose" ;;
+        --quie*|--quet*)             guess="--quiet" ;;
+        --jso*)                      guess="--json" ;;
+        --conf*)                     guess="--config" ;;
+        --vers*)                     guess="--version" ;;
+    esac
+    printf 'https-time-sync: unknown option or command '\''%s'\''. See '\''https-time-sync --help'\''.\n' "$bad" >&2
+    if [[ -n "$guess" ]]; then
+        printf '\nDid you mean:\n  %s\n' "$guess" >&2
+    fi
 }
 
 # Safe KEY=VALUE config parser: strips CRLF, ignores comments, rejects code execution.
@@ -829,11 +986,14 @@ attempt_sync_unlocked() {
     local rc=0
 
     if (( ${#VALID_OFFSETS[@]} > 0 )); then
-        if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == false && "$QUIET" == false ]]; then
             print_probe_table
         fi
         select_consensus "verified TLS " || rc=$?
         if (( rc != 0 )); then
+            if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == true ]]; then
+                emit_check_json false "consensus_failed" 0 0 false
+            fi
             return "$rc"
         fi
     elif (( PASS_CLOCK_TLS_ERRORS > 0 )) && [[ "$ALLOW_INSECURE_BOOTSTRAP" == true ]]; then
@@ -841,28 +1001,40 @@ attempt_sync_unlocked() {
         log_info "Verified TLS failed (likely stale clock); attempting TLS bootstrap."
         used_bootstrap=true
         query_pass true "$ip_mode"
-        if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == false && "$QUIET" == false ]]; then
             print_probe_table
         fi
         select_consensus "TLS-bootstrapped " || rc=$?
         if (( rc != 0 )); then
+            if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == true ]]; then
+                emit_check_json false "bootstrap_consensus_failed" 0 0 true
+            fi
             return "$rc"
         fi
     elif (( PASS_UNTRUSTED_TLS_ERRORS > 0 )); then
-        if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == false && "$QUIET" == false ]]; then
             print_probe_table
+        fi
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == true ]]; then
+            emit_check_json false "tls_untrusted" 0 0 false
         fi
         log_warn "TLS certificate verification failed (untrusted CA, captive portal, or missing ca-certificates). Refusing to update clock."
         return "$RC_VERIFY_OR_QUORUM"
     elif (( PASS_CLOCK_TLS_ERRORS > 0 )); then
-        if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == false && "$QUIET" == false ]]; then
             print_probe_table
+        fi
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == true ]]; then
+            emit_check_json false "tls_clock_error" 0 0 false
         fi
         log_warn "TLS certificate verification failed and ALLOW_INSECURE_BOOTSTRAP=false. Refusing to update clock."
         return "$RC_VERIFY_OR_QUORUM"
     else
-        if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == false && "$QUIET" == false ]]; then
             print_probe_table
+        fi
+        if [[ "$DRY_RUN" == true && "$JSON_OUTPUT" == true ]]; then
+            emit_check_json false "offline" 0 0 false
         fi
         return "$RC_TEMPFAIL"
     fi
@@ -880,9 +1052,13 @@ attempt_sync_unlocked() {
         local target_str delta_fmt
         target_str="$(LC_ALL=C date -u -d "@${chosen_epoch}" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || printf '@%s' "$chosen_epoch")"
         delta_fmt="$(format_signed_sec "$delta")"
-        log_info "DRY-RUN: Would sync via ${SELECTED_MODE} -> ${target_str} (delta: ${delta_fmt})"
-        if [[ "$used_bootstrap" == true ]]; then
-            log_info "DRY-RUN: Note — real sync would run post-bootstrap verified TLS check before accepting."
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            emit_check_json true "$SELECTED_MODE" "$chosen_epoch" "$delta" "$used_bootstrap"
+        else
+            log_info "DRY-RUN: Would sync via ${SELECTED_MODE} -> ${target_str} (delta: ${delta_fmt})"
+            if [[ "$used_bootstrap" == true ]]; then
+                log_info "DRY-RUN: Note — real sync would run post-bootstrap verified TLS check before accepting."
+            fi
         fi
         return "$RC_OK"
     fi
@@ -975,6 +1151,39 @@ detect_timezone() {
     printf '%s' "$tz"
 }
 
+emit_check_json() {
+    local ok_bool="$1"
+    local mode_str="$2"
+    local epoch_val="$3"
+    local delta_val="$4"
+    local boot_bool="$5"
+    local i
+    printf '{\n'
+    printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
+    printf '  "ok": %s,\n' "$ok_bool"
+    printf '  "mode": "%s",\n' "$(json_escape "$mode_str")"
+    printf '  "target_epoch": %s,\n' "$epoch_val"
+    printf '  "delta_sec": %s,\n' "$delta_val"
+    printf '  "used_bootstrap": %s,\n' "$boot_bool"
+    printf '  "endpoints": [\n'
+    for (( i = 0; i < ${#PROBE_URLS[@]}; i++ )); do
+        local comma=","
+        if (( i == ${#PROBE_URLS[@]} - 1 )); then
+            comma=""
+        fi
+        printf '    {"url": "%s", "tls": "%s", "rtt": "%s", "utc": "%s", "delta": "%s", "note": "%s"}%s\n' \
+            "$(json_escape "${PROBE_URLS[$i]}")" \
+            "$(json_escape "${PROBE_TLS[$i]}")" \
+            "$(json_escape "${PROBE_RTT[$i]}")" \
+            "$(json_escape "${PROBE_UTC[$i]}")" \
+            "$(json_escape "${PROBE_DELTA[$i]}")" \
+            "$(json_escape "${PROBE_NOTES[$i]}")" \
+            "$comma"
+    done
+    printf '  ]\n'
+    printf '}\n'
+}
+
 show_status() {
     local ntp_status="unknown"
     if command -v timedatectl >/dev/null 2>&1; then
@@ -1062,6 +1271,26 @@ show_status() {
         done
     fi
 
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local sys_t utc_t
+        sys_t="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+        utc_t="$(LC_ALL=C date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        printf '{\n'
+        printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
+        printf '  "system_time": "%s",\n' "$(json_escape "$sys_t")"
+        printf '  "utc_time": "%s",\n' "$(json_escape "$utc_t")"
+        printf '  "timezone": "%s",\n' "$(json_escape "$tz_val")"
+        printf '  "ntp_synchronized": "%s",\n' "$(json_escape "$ntp_status")"
+        printf '  "boot_stamp": "%s",\n' "$(json_escape "$stamp_status")"
+        printf '  "boot_stamp_path": "%s",\n' "$(json_escape "$STAMP_FILE")"
+        printf '  "service_state": "%s",\n' "$(json_escape "$svc_status")"
+        printf '  "network_hooks": "%s",\n' "$(json_escape "$hooks_str")"
+        printf '  "persistence": "%s",\n' "$(json_escape "$persist_str")"
+        printf '  "config_file": "%s"\n' "$(json_escape "$CONFIG_FILE")"
+        printf '}\n'
+        return 0
+    fi
+
     printf '%shttps-time-sync v%s%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
     printf 'System time:      %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')"
     printf 'UTC time:         %s\n' "$(LC_ALL=C date -u '+%Y-%m-%d %H:%M:%S UTC')"
@@ -1075,41 +1304,116 @@ show_status() {
 }
 
 main() {
-    init_colors
+    # Expand POSIX combined short flags (e.g. -fv -> -f -v, -nv -> -n -v) before parsing
+    local expanded=()
+    local arg j ch end_opts=false
+    for arg in "$@"; do
+        if [[ "$end_opts" == true ]]; then
+            expanded+=("$arg")
+            continue
+        fi
+        if [[ "$arg" == "--" ]]; then
+            end_opts=true
+            continue
+        fi
+        if [[ "$arg" =~ ^-[fwnvqVh]{2,}$ ]]; then
+            for (( j = 1; j < ${#arg}; j++ )); do
+                ch="${arg:$j:1}"
+                expanded+=("-$ch")
+            done
+        else
+            expanded+=("$arg")
+        fi
+    done
 
-    while (( $# > 0 )); do
-        case "$1" in
+    local idx=0
+    local argc=${#expanded[@]}
+    local subcmd=""
+    while (( idx < argc )); do
+        arg="${expanded[$idx]}"
+        case "$arg" in
+            sync)               subcmd="sync" ;;
+            status|--status)    STATUS_MODE=true; subcmd="status" ;;
+            check|--check|--dry-run|-n) DRY_RUN=true; [[ -z "$subcmd" ]] && subcmd="check" ;;
             --force|-f)         FORCE_RUN=true ;;
             --wait|-w)          WAIT_MODE=true ;;
-            --dry-run|-n|--check) DRY_RUN=true ;;
             --verbose|-v)       VERBOSE=true ;;
-            --status)           STATUS_MODE=true ;;
+            --quiet|-q)         QUIET=true ;;
+            --json)             JSON_OUTPUT=true ;;
+            --no-color)         COLOR_MODE="never" ;;
+            --color)
+                if (( idx + 1 >= argc )); then
+                    log_err "--color requires one of: auto, always, never."
+                    return "$RC_USAGE"
+                fi
+                idx=$(( idx + 1 ))
+                COLOR_MODE="${expanded[$idx]}"
+                if [[ "$COLOR_MODE" != "auto" && "$COLOR_MODE" != "always" && "$COLOR_MODE" != "never" ]]; then
+                    log_err "Invalid --color value '$COLOR_MODE' (use: auto, always, never)."
+                    return "$RC_USAGE"
+                fi
+                ;;
+            --color=*)
+                COLOR_MODE="${arg#*=}"
+                if [[ "$COLOR_MODE" != "auto" && "$COLOR_MODE" != "always" && "$COLOR_MODE" != "never" ]]; then
+                    log_err "Invalid --color value '$COLOR_MODE' (use: auto, always, never)."
+                    return "$RC_USAGE"
+                fi
+                ;;
             --config)
-                if (( $# < 2 )); then
+                if (( idx + 1 >= argc )); then
                     log_err "--config requires a path argument."
                     return "$RC_USAGE"
                 fi
-                shift
-                CONFIG_FILE="$1"
+                idx=$(( idx + 1 ))
+                CONFIG_FILE="${expanded[$idx]}"
                 ;;
             --config=*)
-                CONFIG_FILE="${1#*=}"
+                CONFIG_FILE="${arg#*=}"
+                ;;
+            completion)
+                local shell_arg="${expanded[$(( idx + 1 ))]:-bash}"
+                if [[ "$shell_arg" == "--help" || "$shell_arg" == "-h" ]]; then
+                    usage_subcommand "completion"
+                    return "$RC_OK"
+                fi
+                if [[ "$shell_arg" != "bash" ]]; then
+                    log_err "Unsupported completion shell '$shell_arg' (supported: bash)."
+                    return "$RC_USAGE"
+                fi
+                print_bash_completion
+                return "$RC_OK"
+                ;;
+            help)
+                local topic="${expanded[$(( idx + 1 ))]:-}"
+                if [[ -n "$topic" ]]; then
+                    usage_subcommand "$topic"
+                else
+                    usage
+                fi
+                return "$RC_OK"
                 ;;
             --version|-V)
                 printf 'https-time-sync %s\n' "$VERSION"
                 return "$RC_OK"
                 ;;
             --help|-h)
-                usage
+                if [[ -n "$subcmd" ]]; then
+                    usage_subcommand "$subcmd"
+                else
+                    usage
+                fi
                 return "$RC_OK"
                 ;;
             *)
-                log_err "Unknown option: $1 (try --help)"
+                suggest_unknown_arg "$arg"
                 return "$RC_USAGE"
                 ;;
         esac
-        shift
+        idx=$(( idx + 1 ))
     done
+
+    init_colors
 
     if [[ "$STATUS_MODE" == true ]]; then
         show_status
@@ -1119,7 +1423,12 @@ main() {
     load_config "$CONFIG_FILE"
     validate_config || return $?
 
-    trap handle_term TERM INT
+    if [[ "$WAIT_MODE" == true ]]; then
+        trap handle_term TERM INT
+    else
+        trap 'printf "\nCancelled by user (Ctrl+C).\n" >&2; exit '"$RC_INTERRUPTED" INT
+        trap handle_term TERM
+    fi
     trap handle_wake USR1
 
     if [[ "$WAIT_MODE" == false ]]; then

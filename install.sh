@@ -49,6 +49,9 @@ Options:
       --with-gui        Install desktop GUI manager and Start Menu launcher
       --no-gui          Skip installing desktop GUI manager (CLI/service only)
       --no-sync         Skip immediate clock sync after installation/update
+  -y, --yes             Non-interactive mode (standard automation flag)
+  -q, --quiet           Minimal output
+      --no-color        Disable ANSI colors (also respects NO_COLOR)
   -n, --dry-run         Preview actions without modifying any files or system settings
   -h, --help            Show this help message and exit
 EOF
@@ -78,6 +81,22 @@ while (( $# > 0 )); do
             ;;
         --no-sync)
             NO_SYNC=true
+            ;;
+        --yes|-y|--quiet|-q)
+            ;;
+        --no-color)
+            C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+            ;;
+        --color=*)
+            if [[ "${1#*=}" == "never" ]]; then
+                C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+            fi
+            ;;
+        --color)
+            shift
+            if [[ "${1:-}" == "never" ]]; then
+                C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+            fi
             ;;
         --dry-run|-n)
             DRY_RUN=true
@@ -549,6 +568,15 @@ SERVICE_DST="${ROOT_PREFIX}/etc/systemd/system/https-time-sync.service"
 echo "==> $(file_action_verb "$SERVICE_DST") zero-idle systemd boot service..."
 install_lf_file 0644 "${SCRIPT_DIR}/systemd/https-time-sync.service" "$SERVICE_DST"
 
+if [[ -d "${ROOT_PREFIX}/etc/bash_completion.d" ]]; then
+    COMP_TMP="$(mktemp)"
+    bash "${SCRIPT_DIR}/bin/https-time-sync" completion bash > "$COMP_TMP"
+    COMP_DST="${ROOT_PREFIX}/etc/bash_completion.d/https-time-sync"
+    echo "==> $(file_action_verb "$COMP_DST") Bash tab completion..."
+    install_lf_file 0644 "$COMP_TMP" "$COMP_DST"
+    rm -f "$COMP_TMP"
+fi
+
 INSTALLED_HOOKS=()
 if [[ -d "${ROOT_PREFIX}/etc/NetworkManager/dispatcher.d" ]]; then
     NM_DST="${ROOT_PREFIX}/etc/NetworkManager/dispatcher.d/90-https-time-sync"
@@ -673,8 +701,8 @@ printf '  GUI App:  %s\n' "$GUI_SUMMARY"
 printf '  Service:  %s\n' "$SERVICE_SUMMARY"
 echo ""
 echo "Useful commands:"
-echo "  https-time-sync --status        Check clock, NTP, and service status"
-echo "  https-time-sync --check         Test HTTPS endpoints without changing clock"
-echo "  sudo https-time-sync --force    Force an immediate sync"
+echo "  https-time-sync status          Check clock, NTP, and service status (--json supported)"
+echo "  https-time-sync check           Test HTTPS endpoints without changing clock"
+echo "  sudo https-time-sync sync -f    Force an immediate sync"
 echo "  journalctl -u https-time-sync.service -n 20"
 echo "========================================"

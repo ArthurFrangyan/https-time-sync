@@ -319,8 +319,14 @@ cat > "$GUI_OUT" <<EOF
 Type=Application
 Version=1.0
 Name=HTTPS Time Sync (v${VERSION})
+Name[ru]=HTTPS Time Sync — Синхронизация времени (v${VERSION})
+Name[hy]=HTTPS Time Sync — Ժամանակի համաժամեցում (v${VERSION})
 GenericName=Clock Synchronization Manager
+GenericName[ru]=Менеджер синхронизации системных часов
+GenericName[hy]=Համակարգի ժամացույցի համաժամեցման կառավարիչ
 Comment=Install, update, sync, or configure HTTPS Time Sync
+Comment[ru]=Установка, обновление, синхронизация и настройка HTTPS Time Sync
+Comment[hy]=Տեղադրել, թարմացնել, համաժամեցնել կամ կարգավորել HTTPS Time Sync-ը
 Icon=preferences-system-time
 Terminal=false
 Categories=System;Settings;

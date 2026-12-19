@@ -100,16 +100,41 @@ Run with no arguments to open the interactive menu.
 
 Commands:
   install [OPTS]     Install or update https-time-sync (forwards --timezone, --update-config,
-                     --no-sync, --dry-run, --with-gui, --no-gui)
+                     --no-sync, -n/--dry-run, --with-gui, --no-gui, -y/--yes, -q/--quiet)
   update  [OPTS]     Alias for install
-  sync    [OPTS]     Force an immediate clock sync (forwards --verbose)
-  status             Show clock, NTP, boot stamp, service, and hook status
-  check              Test HTTPS endpoints without changing the clock
+  sync    [OPTS]     Force an immediate clock sync (forwards -v/--verbose, -q/--quiet)
+  status  [OPTS]     Show clock, NTP, boot stamp, service, and hook status (supports --json)
+  check   [OPTS]     Test HTTPS endpoints without changing the clock (supports --json)
   logs               Show recent systemd journal logs
-  uninstall [OPTS]   Uninstall https-time-sync (forwards --purge)
+  uninstall [OPTS]   Uninstall https-time-sync (forwards --purge, -n/--dry-run, -y/--yes)
+  completion bash    Print Bash tab-completion script
+  help [COMMAND]     Show help for the CLI manager or a command
   -V, --version      Print bundled version and exit
   -h, --help         Show this help message and exit
+
+Global Options (accepted before or after a command):
+  --no-color, --color=auto|always|never, -q/--quiet, -v/--verbose, -y/--yes, --json
 EOF
+}
+
+suggest_unknown_cmd() {
+    local bad="$1"
+    local guess=""
+    case "${bad,,}" in
+        inst*|ins*)          guess="install" ;;
+        upd*)                guess="update" ;;
+        syn*|snc*)           guess="sync" ;;
+        stat*|staus*|sttus*) guess="status" ;;
+        chk*|chek*|chekc*)   guess="check" ;;
+        log*)                guess="logs" ;;
+        uninst*|rm*|rem*)    guess="uninstall" ;;
+        comp*|bash*)         guess="completion" ;;
+        hlp*|hep*)           guess="help" ;;
+    esac
+    printf 'https-time-sync-cli: '\''%s'\'' is not a command. See '\''--help'\''.\n' "$bad" >&2
+    if [[ -n "$guess" ]]; then
+        printf '\nDid you mean:\n  %s\n' "$guess" >&2
+    fi
 }
 
 cmd_install() {
@@ -128,14 +153,14 @@ cmd_install() {
 }
 
 cmd_uninstall() {
-    local help_only=false
+    local unpriv=false
     local a
     for a in "$@"; do
-        if [[ "$a" == "--help" || "$a" == "-h" ]]; then
-            help_only=true
+        if [[ "$a" == "--help" || "$a" == "-h" || "$a" == "--dry-run" || "$a" == "-n" ]]; then
+            unpriv=true
         fi
     done
-    if [[ "$help_only" == true ]]; then
+    if [[ "$unpriv" == true ]]; then
         bash "${PAYLOAD_DIR}/uninstall.sh" "$@"
     else
         run_privileged bash "${PAYLOAD_DIR}/uninstall.sh" "$@"
@@ -286,8 +311,49 @@ interactive_menu() {
 }
 
 main() {
+    # Extract leading global flags (git-style: flags work before OR after the subcommand)
+    local pre_flags=()
+    while (( $# > 0 )); do
+        case "$1" in
+            --no-color)
+                C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+                pre_flags+=("$1")
+                shift
+                ;;
+            --color=*)
+                if [[ "${1#*=}" == "never" ]]; then
+                    C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+                fi
+                pre_flags+=("$1")
+                shift
+                ;;
+            --color)
+                if (( $# < 2 )); then
+                    printf '%sERROR:%s --color requires a value (auto|always|never).\n' "$C_RED" "$C_RESET" >&2
+                    return 2
+                fi
+                if [[ "$2" == "never" ]]; then
+                    C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_CYAN=""; C_DIM=""; C_RESET=""
+                fi
+                pre_flags+=("$1" "$2")
+                shift 2
+                ;;
+            -q|--quiet|-v|--verbose|-y|--yes|--json)
+                pre_flags+=("$1")
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
     if (( $# == 0 )); then
-        interactive_menu
+        if [[ -t 0 && -t 1 ]]; then
+            interactive_menu
+        else
+            usage
+        fi
         return 0
     fi
 
@@ -295,31 +361,43 @@ main() {
     shift
     case "$subcmd" in
         install|--install|update|--update)
-            cmd_install "$@"
+            cmd_install ${pre_flags[@]+"${pre_flags[@]}"} "$@"
             ;;
         sync|--sync)
-            cmd_sync "$@"
+            cmd_sync ${pre_flags[@]+"${pre_flags[@]}"} "$@"
             ;;
         status|--status)
-            cmd_status "$@"
+            cmd_status ${pre_flags[@]+"${pre_flags[@]}"} "$@"
             ;;
         check|--check|dry-run|--dry-run)
-            cmd_check "$@"
+            cmd_check ${pre_flags[@]+"${pre_flags[@]}"} "$@"
             ;;
         logs|--logs)
             cmd_logs
             ;;
         uninstall|--uninstall)
-            cmd_uninstall "$@"
+            cmd_uninstall ${pre_flags[@]+"${pre_flags[@]}"} "$@"
+            ;;
+        completion)
+            bash "$(active_bin)" completion "${1:-bash}"
             ;;
         --version|-V|version)
             printf 'https-time-sync-cli %s\n' "$BUNDLED_VERSION"
             ;;
         --help|-h|help)
-            usage
+            if (( $# > 0 )); then
+                case "$1" in
+                    install|update) bash "${PAYLOAD_DIR}/install.sh" --help ;;
+                    uninstall)      bash "${PAYLOAD_DIR}/uninstall.sh" --help ;;
+                    sync|status|check|completion) bash "$(active_bin)" help "$1" ;;
+                    *)              usage ;;
+                esac
+            else
+                usage
+            fi
             ;;
         *)
-            printf '%sERROR:%s Unknown command: %s (try --help)\n' "$C_RED" "$C_RESET" "$subcmd" >&2
+            suggest_unknown_cmd "$subcmd"
             return 2
             ;;
     esac

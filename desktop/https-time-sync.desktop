@@ -4,8 +4,14 @@
 Type=Application
 Version=1.0
 Name=HTTPS Time Sync
+Name[ru]=HTTPS Time Sync — Синхронизация времени
+Name[hy]=HTTPS Time Sync — Ժամանակի համաժամեցում
 GenericName=Clock Synchronization Manager
+GenericName[ru]=Менеджер синхронизации системных часов
+GenericName[hy]=Համակարգի ժամացույցի համաժամեցման կառավարիչ
 Comment=Sync system clock over HTTPS when NTP is blocked
+Comment[ru]=Синхронизация системных часов по HTTPS, когда NTP заблокирован
+Comment[hy]=Համաժամեցնել համակարգի ժամացույցը HTTPS-ով, երբ NTP-ն արգելափակված է
 Exec=/usr/local/bin/https-time-sync-gui
 Icon=preferences-system-time
 Terminal=false

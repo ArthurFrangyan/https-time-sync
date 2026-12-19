@@ -15,27 +15,27 @@ Download the edition you need from the **Releases** page (or copy it onto a USB 
 | **GUI App** | Regular users on Raspberry Pi OS / Linux Desktop (no terminal) | `HTTPS-Time-Sync-v*.desktop` |
 | **CLI Manager** | Terminal, SSH, headless Raspberry Pi OS Lite, servers | `https-time-sync-cli-v*.sh` |
 
-### Option 1: GUI App (No Terminal Needed)
+### Option 1: GUI App (No Terminal Needed — EN / RU / HY)
 1. Copy **`HTTPS-Time-Sync-v*.desktop`** onto a USB flash drive or download it to your Raspberry Pi.
 2. **Double-click** the file *(choose **Execute** if your file manager asks)*.
-3. Click the big **`Install HTTPS Time Sync`** button.
+3. Switch languages anytime with one click (`EN` default / `RU` / `HY`) in the top-right corner, then click the big **`Install HTTPS Time Sync`** button.
    *(No password needed on default Raspberry Pi OS; standard Linux desktops show the normal system password prompt.)*
 4. Done! The clock syncs automatically on every boot, and **HTTPS Time Sync** is added to your **Applications Menu** (*System / Preferences*) whenever you want to sync manually, test connection, change timezone/settings, or uninstall.
 
-### Option 2: CLI Manager (Terminal / SSH / Pi OS Lite)
-Run with no arguments to open the interactive menu:
+### Option 2: CLI Manager (Terminal / SSH / Automation)
+Run interactively on a terminal with no arguments *(prints concise usage without hanging when piped/scripted)*:
 ```bash
 bash https-time-sync-cli-v*.sh
 ```
 
-Or run commands directly (non-interactive):
+Or run `git`-style subcommands directly (scriptable, English-only):
 ```bash
 sudo bash https-time-sync-cli-v*.sh install
-sudo bash https-time-sync-cli-v*.sh install --timezone Asia/Yerevan
-bash https-time-sync-cli-v*.sh status
-bash https-time-sync-cli-v*.sh check
-sudo bash https-time-sync-cli-v*.sh sync
-sudo bash https-time-sync-cli-v*.sh uninstall --purge
+sudo bash https-time-sync-cli-v*.sh install --timezone Asia/Yerevan -y
+bash https-time-sync-cli-v*.sh status --json
+bash https-time-sync-cli-v*.sh check --json
+sudo bash https-time-sync-cli-v*.sh sync -v
+sudo bash https-time-sync-cli-v*.sh uninstall --purge -y
 ```
 
 ---
@@ -63,17 +63,20 @@ sudo bash https-time-sync-cli-v*.sh uninstall --purge
 
 ## Everyday Commands & Uninstalling
 
-Once installed, `https-time-sync` is available directly on your `PATH`:
+Once installed, `https-time-sync` is available directly on your `PATH` (with Bash tab completion installed to `/etc/bash_completion.d/https-time-sync` and standard `git`-style subcommands + POSIX short flags; legacy `--status` / `--check` flags remain supported):
 
 | Task | Command |
 | :--- | :--- |
-| Check clock, NTP, boot stamp, service & hooks | `https-time-sync --status` |
-| Test HTTPS endpoints (table of RTT & delta, no changes) | `https-time-sync --check` |
-| Force an immediate sync | `sudo https-time-sync --force --verbose` |
-| Open the desktop GUI manager | `https-time-sync-gui` *(or Applications Menu)* |
+| Check clock, NTP, boot stamp, service & hooks | `https-time-sync status` *(add `--json` for scripts)* |
+| Test HTTPS endpoints (table of RTT & delta, no changes) | `https-time-sync check` *(add `--json` for scripts)* |
+| Force an immediate verbose sync | `sudo https-time-sync sync -fv` |
+| Quiet scriptable dry-run check | `https-time-sync check -q` |
+| Per-command help & Bash completion | `https-time-sync help status` / `https-time-sync completion bash` |
+| Open the desktop GUI manager (`EN`/`RU`/`HY`) | `https-time-sync-gui` *(or `--lang ru` / `--lang hy` / Applications Menu)* |
 | View installed version | `https-time-sync --version` |
 | View recent logs / warnings only | `journalctl -u https-time-sync.service -n 20` *(add `-p warning`)* |
 | Edit configuration | `sudo nano /etc/https-time-sync.conf` |
+| Preview uninstall without changes | `bash /usr/local/share/https-time-sync/uninstall.sh -n` |
 | Uninstall (keeping settings) | Open GUI → **Uninstall**, or `sudo bash /usr/local/share/https-time-sync/uninstall.sh` |
 | Uninstall completely (including config) | `sudo bash /usr/local/share/https-time-sync/uninstall.sh --purge` |
 

@@ -7,6 +7,7 @@ set -euo pipefail
 
 ORIG_ARGS=("$@")
 PURGE=false
+DRY_RUN=false
 ROOT_PREFIX="${HTTPS_TIME_SYNC_ROOT:-}"
 
 C_BOLD=""
@@ -31,6 +32,9 @@ Clean uninstaller for https-time-sync.
 
 Options:
       --purge           Also remove /etc/https-time-sync.conf (and .bak backup)
+  -n, --dry-run         Preview files that would be removed without changing anything
+  -y, --yes             Non-interactive mode (standard automation flag)
+      --no-color        Disable ANSI colors (also respects NO_COLOR)
   -h, --help            Show this help message and exit
 EOF
 }
@@ -39,6 +43,25 @@ while (( $# > 0 )); do
     case "$1" in
         --purge)
             PURGE=true
+            ;;
+        --dry-run|-n)
+            DRY_RUN=true
+            ;;
+        --yes|-y|-q|--quiet)
+            ;;
+        --no-color)
+            C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_RESET=""
+            ;;
+        --color=*)
+            if [[ "${1#*=}" == "never" ]]; then
+                C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_RESET=""
+            fi
+            ;;
+        --color)
+            shift
+            if [[ "${1:-}" == "never" ]]; then
+                C_BOLD=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_RESET=""
+            fi
             ;;
         --help|-h)
             usage
@@ -52,13 +75,32 @@ while (( $# > 0 )); do
     shift
 done
 
-if [[ -z "$ROOT_PREFIX" && "${EUID}" -ne 0 ]]; then
+if [[ "$DRY_RUN" == false && -z "$ROOT_PREFIX" && "${EUID}" -ne 0 ]]; then
     if (( ${#ORIG_ARGS[@]} > 0 )); then
         printf '%sERROR:%s Please run as root: sudo bash uninstall.sh %s\n' "$C_RED" "$C_RESET" "${ORIG_ARGS[*]}" >&2
     else
         printf '%sERROR:%s Please run as root: sudo bash uninstall.sh\n' "$C_RED" "$C_RESET" >&2
     fi
     exit 1
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[DRY-RUN] Would stop/disable https-time-sync.service and remove installed files:"
+    for p in \
+        "${ROOT_PREFIX}/etc/systemd/system/https-time-sync.service" \
+        "${ROOT_PREFIX}/etc/bash_completion.d/https-time-sync" \
+        "${ROOT_PREFIX}/usr/local/bin/https-time-sync" \
+        "${ROOT_PREFIX}/usr/local/bin/https-time-sync-gui" \
+        "${ROOT_PREFIX}/usr/local/share/applications/https-time-sync.desktop" \
+        "${ROOT_PREFIX}/usr/local/share/doc/https-time-sync" \
+        "${ROOT_PREFIX}/usr/local/share/https-time-sync"; do
+        [[ -e "$p" ]] && printf '  Would remove: %s\n' "$p"
+    done
+    if [[ "$PURGE" == true && -e "${ROOT_PREFIX}/etc/https-time-sync.conf" ]]; then
+        printf '  Would purge:  %s/etc/https-time-sync.conf\n' "$ROOT_PREFIX"
+    fi
+    echo "[DRY-RUN] Complete — no files were removed."
+    exit 0
 fi
 
 echo "==> Stopping and disabling systemd units..."
@@ -73,6 +115,7 @@ rm -f "${ROOT_PREFIX}/etc/NetworkManager/dispatcher.d/90-https-time-sync"
 rm -f "${ROOT_PREFIX}/lib/dhcpcd/dhcpcd-hooks/90-https-time-sync"
 rm -f "${ROOT_PREFIX}/usr/lib/dhcpcd/dhcpcd-hooks/90-https-time-sync"
 rm -f "${ROOT_PREFIX}/etc/networkd-dispatcher/routable.d/90-https-time-sync"
+rm -f "${ROOT_PREFIX}/etc/bash_completion.d/https-time-sync"
 rm -f "${ROOT_PREFIX}/usr/local/bin/https-time-sync"
 rm -f "${ROOT_PREFIX}/usr/local/bin/https-time-sync-gui"
 rm -f "${ROOT_PREFIX}/usr/local/share/applications/https-time-sync.desktop"
