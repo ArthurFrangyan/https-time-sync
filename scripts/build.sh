@@ -2,8 +2,9 @@
 # Build version-separated single-file CLI and GUI deliverables into dist/v<VERSION>/.
 #
 # Outputs:
-#   dist/v<VERSION>/https-time-sync-cli-v<VERSION>.sh    (All-in-one CLI manager)
-#   dist/v<VERSION>/HTTPS-Time-Sync-v<VERSION>.desktop   (Double-click single-file GUI app)
+#   dist/v<VERSION>/https-time-sync_<VERSION>_all.deb    (Native Debian/Ubuntu/Pi .deb — zero trust prompts!)
+#   dist/v<VERSION>/HTTPS-Time-Sync-v<VERSION>.desktop   (Portable USB double-click GUI app)
+#   dist/v<VERSION>/https-time-sync-cli-v<VERSION>.sh    (All-in-one CLI manager + `gui` command)
 #
 # Author: Artur Frangian
 # SPDX-License-Identifier: MIT
@@ -339,7 +340,108 @@ EOF
 # Prefix every base64 line with '#' so the .desktop file remains 100% FreeDesktop INI compliant
 awk '{ print "#" $0 }' "$B64_FILE" >> "$GUI_OUT"
 printf '#__PAYLOAD_END__\n' >> "$GUI_OUT"
-chmod 0644 "$GUI_OUT"
+chmod 0755 "$GUI_OUT"
+
+# ---------------------------------------------------------------------------
+# 3. Build Native Debian / Ubuntu / Raspberry Pi OS Package (.deb)
+# ---------------------------------------------------------------------------
+DEB_OUT="${OUT_DIR}/https-time-sync_${VERSION}_all.deb"
+if command -v python3 >/dev/null 2>&1; then
+    echo "==> Building ${DEB_OUT}..."
+    COMP_FILE="${WORK_DIR}/https-time-sync.completion"
+    bash "${STAGE_DIR}/bin/https-time-sync" completion bash | tr -d '\r' > "$COMP_FILE"
+    python3 -B - "$STAGE_DIR" "$COMP_FILE" "$DEB_OUT" "$VERSION" <<'PYDEB'
+import gzip, io, os, sys, tarfile
+
+stage_dir, comp_file, deb_out, version = sys.argv[1:5]
+
+def make_targz(entries):
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            seen = set()
+            for arc, data, mode in entries:
+                parts = arc.strip("./").split("/")
+                for d in range(len(parts)):
+                    dp = "./" if d == 0 else "./" + "/".join(parts[:d]) + "/"
+                    if dp not in seen:
+                        seen.add(dp)
+                        di = tarfile.TarInfo(name=dp)
+                        di.type = tarfile.DIRTYPE
+                        di.mode = 0o755
+                        di.uid = di.gid = di.mtime = 0
+                        di.uname = di.gname = "root"
+                        tf.addfile(di)
+                if data is not None:
+                    ti = tarfile.TarInfo(name=arc)
+                    ti.size = len(data)
+                    ti.mode = mode
+                    ti.uid = ti.gid = ti.mtime = 0
+                    ti.uname = ti.gname = "root"
+                    tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+def ar_member(name, payload):
+    hdr = "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n".format(name, 0, 0, 0, 100644, len(payload)).encode("ascii")
+    return hdr + payload + (b"\n" if len(payload) % 2 == 1 else b"")
+
+cli_bytes = open(os.path.join(stage_dir, "bin", "https-time-sync"), "rb").read()
+gui_bytes = open(os.path.join(stage_dir, "gui", "https-time-sync-gui.py"), "rb").read()
+comp_bytes = open(comp_file, "rb").read()
+desk_raw = open(os.path.join(stage_dir, "desktop", "https-time-sync.desktop"), "r", encoding="utf-8").read()
+desk_bytes = desk_raw.replace("Exec=/usr/local/bin/https-time-sync-gui", "Exec=/usr/bin/https-time-sync-gui").encode("utf-8")
+
+data_entries = [
+    ("./usr/bin/https-time-sync", cli_bytes, 0o755),
+    ("./usr/bin/https-time-sync-gui", gui_bytes, 0o755),
+    ("./usr/share/applications/https-time-sync.desktop", desk_bytes, 0o644),
+    ("./usr/share/bash-completion/completions/https-time-sync", comp_bytes, 0o644),
+]
+total_bytes = len(cli_bytes) + len(gui_bytes) + len(desk_bytes) + len(comp_bytes)
+
+for dp, dirs, fns in os.walk(stage_dir):
+    dirs.sort()
+    for fn in sorted(fns):
+        full = os.path.join(dp, fn)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
+        raw = open(full, "rb").read()
+        mode = 0o755 if (os.stat(full).st_mode & 0o111) else 0o644
+        data_entries.append(("./usr/share/https-time-sync/" + rel, raw, mode))
+        total_bytes += len(raw)
+
+data_tgz = make_targz(data_entries)
+kb = max(1, (total_bytes + 1023) // 1024)
+ctrl = (
+    "Package: https-time-sync\n"
+    "Version: {ver}\n"
+    "Section: admin\n"
+    "Priority: optional\n"
+    "Architecture: all\n"
+    "Installed-Size: {kb}\n"
+    "Maintainer: Artur Frangian <noreply@localhost>\n"
+    "Depends: bash, curl, python3 (>= 3.6)\n"
+    "Description: Zero-idle fallback system clock synchronization over HTTPS\n"
+    " Syncs Linux and Raspberry Pi system clocks once per boot over HTTPS\n"
+    " Date headers on networks where NTP (UDP/123) and HTTP (TCP/80) are\n"
+    " blocked. Includes a trilingual (EN/RU/HY) desktop GUI and git-style CLI.\n"
+).format(ver=version, kb=kb).encode("utf-8")
+
+post = (
+    "#!/bin/sh\n"
+    "set -e\n"
+    "if command -v update-desktop-database >/dev/null 2>&1; then\n"
+    "    update-desktop-database -q /usr/share/applications 2>/dev/null || true\n"
+    "fi\n"
+    "exit 0\n"
+).encode("ascii")
+
+control_tgz = make_targz([("./control", ctrl, 0o644), ("./postinst", post, 0o755), ("./postrm", post, 0o755)])
+deb_bytes = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.gz", control_tgz) + ar_member("data.tar.gz", data_tgz)
+with open(deb_out, "wb") as fh:
+    fh.write(deb_bytes)
+os.chmod(deb_out, 0o644)
+PYDEB
+fi
 
 echo ""
 echo "Build complete! Versioned release artifacts in ${OUT_DIR}:"

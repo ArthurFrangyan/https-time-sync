@@ -12,17 +12,20 @@ Download the edition you need from the **Releases** page (or copy it onto a USB 
 
 | Edition | Best For | Release File |
 | :--- | :--- | :--- |
-| **GUI App** | Regular users on Raspberry Pi OS / Linux Desktop (no terminal) | `HTTPS-Time-Sync-v*.desktop` |
-| **CLI Manager** | Terminal, SSH, headless Raspberry Pi OS Lite, servers | `https-time-sync-cli-v*.sh` |
+| **`.deb` Package (Recommended)** | **Ubuntu Desktop & Raspberry Pi Desktop** (double-click in `Downloads`, zero trust prompt!) | `https-time-sync_*_all.deb` |
+| **Portable `.desktop` App** | Raspberry Pi OS USB drive (`pcmanfm`, no install) | `HTTPS-Time-Sync-v*.desktop` |
+| **CLI Manager** | Terminal, SSH, headless Raspberry Pi OS Lite, servers (or `bash ... gui`) | `https-time-sync-cli-v*.sh` |
 
-### Option 1: GUI App (No Terminal Needed — EN / RU / HY)
-1. Copy **`HTTPS-Time-Sync-v*.desktop`** onto a USB flash drive or download it to your Raspberry Pi.
-2. **Double-click** the file *(choose **Execute** if your file manager asks)*.
-3. Switch languages anytime with one click (`EN` default / `RU` / `HY`) in the top-right corner, then click the big **`Install HTTPS Time Sync`** button.
-   *(No password needed on default Raspberry Pi OS; standard Linux desktops show the normal system password prompt.)*
-4. Done! The clock syncs automatically on every boot, and **HTTPS Time Sync** is added to your **Applications Menu** (*System / Preferences*) whenever you want to sync manually, test connection, change timezone/settings, or uninstall.
+### Option 1: Double-Click `.deb` Installer (Zero Trust Errors on Ubuntu & Pi OS)
+1. Double-click **`https-time-sync_*_all.deb`** right in `Downloads` or on a USB drive *(or run `sudo dpkg -i https-time-sync_*_all.deb`)*.
+2. Click **Install** and enter your password once.
+3. Open **HTTPS Time Sync** from your **Applications Menu** (trusted automatically!), switch `EN` (default) / `RU` / `HY` in the top-right corner anytime, and click **`Install HTTPS Time Sync`** to enable automatic boot sync.
 
-### Option 2: CLI Manager (Terminal / SSH / Automation)
+### Option 2: Portable GUI App (No Install Needed)
+- **On Raspberry Pi OS:** Copy **`HTTPS-Time-Sync-v*.desktop`** onto a USB drive or Downloads, double-click it *(choose **Execute** if asked)*, pick `EN`/`RU`/`HY`, and click **`Install HTTPS Time Sync`**.
+- **On Ubuntu (without trusting `.desktop`):** Run `bash https-time-sync-cli-v*.sh gui` from any folder.
+
+### Option 3: CLI Manager (Terminal / SSH / Automation)
 Run interactively on a terminal with no arguments *(prints concise usage without hanging when piped/scripted)*:
 ```bash
 bash https-time-sync-cli-v*.sh
@@ -133,8 +136,9 @@ bash scripts/build.sh
 
 ```text
 dist/v<VERSION>/
-├── HTTPS-Time-Sync-v<VERSION>.desktop    # Single-file double-click GUI app
-└── https-time-sync-cli-v<VERSION>.sh     # Single-file all-in-one CLI manager
+├── https-time-sync_<VERSION>_all.deb     # Native Ubuntu/Debian/Pi .deb (zero trust prompt!)
+├── HTTPS-Time-Sync-v<VERSION>.desktop    # Portable double-click GUI app
+└── https-time-sync-cli-v<VERSION>.sh     # Single-file all-in-one CLI manager (+ `gui` command)
 ```
 
 ### Running the Offline Test Suite

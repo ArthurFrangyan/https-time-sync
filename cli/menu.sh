@@ -107,6 +107,7 @@ Commands:
   check   [OPTS]     Test HTTPS endpoints without changing the clock (supports --json)
   logs               Show recent systemd journal logs
   uninstall [OPTS]   Uninstall https-time-sync (forwards --purge, -n/--dry-run, -y/--yes)
+  gui [OPTS]         Launch the trilingual desktop GUI (supports --lang en|ru|hy)
   completion bash    Print Bash tab-completion script
   help [COMMAND]     Show help for the CLI manager or a command
   -V, --version      Print bundled version and exit
@@ -377,6 +378,14 @@ main() {
             ;;
         uninstall|--uninstall)
             cmd_uninstall ${pre_flags[@]+"${pre_flags[@]}"} "$@"
+            ;;
+        gui|--gui)
+            if command -v python3 >/dev/null 2>&1; then
+                HTTPS_TIME_SYNC_PAYLOAD_DIR="$PAYLOAD_DIR" python3 -B "${PAYLOAD_DIR}/gui/https-time-sync-gui.py" "$@"
+            else
+                printf '%sERROR:%s python3 is required to launch the desktop GUI.\n' "$C_RED" "$C_RESET" >&2
+                return 1
+            fi
             ;;
         completion)
             bash "$(active_bin)" completion "${1:-bash}"

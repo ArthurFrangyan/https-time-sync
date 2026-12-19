@@ -23,7 +23,7 @@ import time
 from datetime import datetime, timezone
 
 APP_NAME = "HTTPS Time Sync"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 DEFAULT_LANG = "en"
 LANG_OPTIONS = (
@@ -505,13 +505,19 @@ class PayloadManager:
             self.payload_dir = self.temp_dir
             self.has_installer = os.path.isfile(os.path.join(self.payload_dir, "install.sh"))
         else:
-            # Running from source checkout (gui/https-time-sync-gui.py)
+            # Running from source checkout (gui/https-time-sync-gui.py) or .deb package (/usr/share/https-time-sync)
             here = os.path.dirname(os.path.abspath(__file__))
             repo_candidate = os.path.dirname(here)
+            deb_candidate = pjoin("/usr/share/https-time-sync")
             if os.path.isfile(os.path.join(repo_candidate, "install.sh")) and os.path.isfile(
                 os.path.join(repo_candidate, "bin", "https-time-sync")
             ):
                 self.payload_dir = repo_candidate
+                self.has_installer = True
+            elif os.path.isfile(os.path.join(deb_candidate, "install.sh")) and os.path.isfile(
+                os.path.join(deb_candidate, "bin", "https-time-sync")
+            ):
+                self.payload_dir = deb_candidate
                 self.has_installer = True
 
         if self.payload_dir:
@@ -544,18 +550,21 @@ class PayloadManager:
         return ""
 
     def active_cli_bin(self):
-        installed = pjoin("/usr/local/bin/https-time-sync")
-        if os.path.isfile(installed):
-            return installed
+        for cand in (pjoin("/usr/local/bin/https-time-sync"), pjoin("/usr/bin/https-time-sync")):
+            if os.path.isfile(cand):
+                return cand
         return self.script_path(os.path.join("bin", "https-time-sync"))
 
     def active_uninstall_script(self):
         bundled = self.script_path("uninstall.sh")
         if bundled:
             return bundled
-        installed = pjoin("/usr/local/share/https-time-sync/uninstall.sh")
-        if os.path.isfile(installed):
-            return installed
+        for cand in (
+            pjoin("/usr/local/share/https-time-sync/uninstall.sh"),
+            pjoin("/usr/share/https-time-sync/uninstall.sh"),
+        ):
+            if os.path.isfile(cand):
+                return cand
         return ""
 
 
